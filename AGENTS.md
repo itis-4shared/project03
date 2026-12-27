@@ -7,7 +7,7 @@
 ## 2. Tech Stack & Constraints
 - Framework: React 19 + TypeScript (strict) + Vite + Tailwind CSS.
 - Font: Load `Noto Sans JP` for all Japanese text.
-- Hosting & Automation: GitHub Pages (static) + GitHub Actions + Gemini API free tier (`gemini-2.5-flash` or configurable via env `GEMINI_MODEL`).
+- Hosting & Automation: GitHub Pages (static) + GitHub Actions + Gemini API free tier (`gemini-3.5-flash-lite` or configurable via env `GEMINI_MODEL`).
 - Zero paid backend: All user progress, quiz history, and SRS review states persist locally via `src/utils/storage.ts` with JSON export/import backup.
 
 ## 3. Non-Negotiable Japanese Study Rules

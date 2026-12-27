@@ -497,7 +497,7 @@ async function main() {
 
   const targetDate = process.env.TARGET_DATE?.trim() || getKstDateString();
   const weekId = getIsoWeekId(targetDate);
-  const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+  const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
   const maxRetries = Math.max(1, Number.parseInt(process.env.MAX_RETRIES ?? '3', 10) || 3);
 
   const weeklyIndex = await readJsonFile(WEEKLY_INDEX_PATH, {
