@@ -1,0 +1,58 @@
+name: Generate Daily JLPT N3 Content
+
+on:
+  schedule:
+    # 매일 한국시간(KST, UTC+9) 오전 6시 30분 = UTC 21시 30분
+    - cron: '30 21 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '이미 오늘 날짜 데이터가 있어도 강제로 다시 생성'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate daily JLPT N3 JSON
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            node scripts/generate_daily.mjs --force
+          else
+            node scripts/generate_daily.mjs
+          fi
+
+      - name: Commit and push new daily content
+        run: |
+          if [ -z "$(git status --porcelain public/data/)" ]; then
+            echo "No new content changes to commit."
+            exit 0
+          fi
+
+          LATEST_DAY=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('public/data/index.json','utf8')).latestDay);")
+          PADDED=$(printf "%03d" "$LATEST_DAY")
+          node scripts/generate_daily.mjs --validate-only "public/data/day-${PADDED}.json"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/data/
+          git commit -m "chore(content): add JLPT N3 Day ${LATEST_DAY} daily content"
+          git push origin main

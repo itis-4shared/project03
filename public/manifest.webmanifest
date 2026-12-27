@@ -1,0 +1,19 @@
+{
+  "name": "JLPT N3 일일 학습 PWA",
+  "short_name": "JLPT N3",
+  "description": "JLPT N3 일일 10단어 학습, 5유형 실전 퀴즈, 오답·정답률 추적 및 NotebookLM 복사용 PWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f6f9",
+  "theme_color": "#2563eb",
+  "lang": "ja",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
