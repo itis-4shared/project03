@@ -81,14 +81,9 @@ export function WordStudyView({
                     <div className="text-[1.6rem] font-bold tracking-wide text-[var(--text-main)]">
                       <RubyText text={word.ruby} showFurigana={showFurigana} />
                     </div>
-                    <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                      <span className="text-[0.84rem] font-medium text-[var(--text-sub)]">
-                        {showFurigana ? word.reading : '읽기 숨김'}
-                      </span>
-                      <span className="text-[0.98rem] font-bold text-[var(--text-main)] keep-all">
-                        {word.meaning_ko}
-                      </span>
-                    </div>
+                    <p className="mt-0.5 mb-0 text-[0.98rem] font-bold text-[var(--text-main)] keep-all">
+                      {word.meaning_ko}
+                    </p>
                   </div>
                 </div>
 
