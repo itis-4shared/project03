@@ -12,6 +12,10 @@ on:
         default: false
         type: boolean
 
+env:
+  # GitHub Actions cron은 UTC 기준이므로 21:30 UTC = 매일 한국시간(KST) 오전 6시 30분
+  TZ: Asia/Seoul
+
 permissions:
   contents: write
 

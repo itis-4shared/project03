@@ -1,0 +1,61 @@
+name: Generate Weekly JLPT N3 Quiz
+
+on:
+  schedule:
+    # 매주 일요일 한국시간(KST, UTC+9) 오전 6시 30분 = 토요일 UTC 21시 30분
+    - cron: '30 21 * * 6'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '이미 이번 주차 데이터가 있어도 강제로 다시 생성'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  # 런타임 날짜·로그를 한국시간(KST) 기준으로 통일
+  TZ: Asia/Seoul
+
+permissions:
+  contents: write
+
+jobs:
+  generate-weekly:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate weekly JLPT N3 quiz JSON
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            node scripts/generate_weekly.mjs --force
+          else
+            node scripts/generate_weekly.mjs
+          fi
+
+      - name: Commit and push weekly quiz content
+        run: |
+          if [ -z "$(git status --porcelain public/data/weekly/)" ]; then
+            echo "No new weekly quiz changes to commit."
+            exit 0
+          fi
+
+          LATEST_WEEK=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('public/data/weekly/index.json','utf8')).latestWeekId);")
+          node scripts/generate_weekly.mjs --validate-only "public/data/weekly/week-${LATEST_WEEK}.json"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/data/weekly/
+          git commit -m "chore(content): add JLPT N3 weekly quiz ${LATEST_WEEK}"
+          git push origin main

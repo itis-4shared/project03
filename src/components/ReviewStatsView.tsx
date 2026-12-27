@@ -1,5 +1,11 @@
 import { useMemo, useRef, useState } from 'react';
-import type { AccuracyLogMap, QuizResultRecord } from '../types/study';
+import {
+  QUIZ_TYPES,
+  QUIZ_TYPE_SHORT_LABELS,
+  type AccuracyLogMap,
+  type QuizResultRecord,
+  type TypeAccuracyMap,
+} from '../types/study';
 import {
   exportAllDataJson,
   getTodayDateString,
@@ -9,6 +15,7 @@ import { RubyText } from './RubyText';
 
 interface ReviewStatsViewProps {
   accuracyLog: AccuracyLogMap;
+  typeAccuracy: TypeAccuracyMap;
   latestResult: QuizResultRecord | null;
   onDataImported: () => void;
 }
@@ -17,6 +24,7 @@ type StatsFilter = 'wrong' | 'all';
 
 export function ReviewStatsView({
   accuracyLog,
+  typeAccuracy,
   latestResult,
   onDataImported,
 }: ReviewStatsViewProps) {
@@ -160,6 +168,52 @@ export function ReviewStatsView({
               {totalRate}%
             </div>
           </div>
+        </div>
+      </div>
+
+      <div className="mb-3.5 rounded-2xl border border-[var(--border)] bg-[var(--card-bg)] p-4 shadow-[0_2px_8px_rgba(15,23,42,0.04)]">
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <h2 className="m-0 text-[0.94rem] font-bold text-[var(--text-main)]">
+            5대 유형별 누적 정답률
+          </h2>
+          <span className="text-[0.72rem] text-[var(--text-sub)]">
+            일일·주간 퀴즈 통합
+          </span>
+        </div>
+        <div className="flex flex-col gap-2.5">
+          {QUIZ_TYPES.map((type) => {
+            const stat = typeAccuracy[type];
+            const pct =
+              stat.attempts > 0 ? (stat.correct / stat.attempts) * 100 : 0;
+            const barColor =
+              stat.attempts === 0
+                ? 'bg-[#cbd5e1]'
+                : pct < 70
+                  ? 'bg-[#ef4444]'
+                  : pct < 90
+                    ? 'bg-[#f59e0b]'
+                    : 'bg-[#10b981]';
+            return (
+              <div key={type}>
+                <div className="mb-1 flex items-center justify-between text-[0.8rem]">
+                  <span className="font-bold text-[var(--text-main)]">
+                    {QUIZ_TYPE_SHORT_LABELS[type]}
+                  </span>
+                  <span className="text-[var(--text-sub)]">
+                    {stat.attempts > 0
+                      ? `${stat.correct}/${stat.attempts} (${pct.toFixed(1)}%)`
+                      : '미응시'}
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#e2e8f0]">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                    style={{ width: `${stat.attempts > 0 ? pct : 0}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 

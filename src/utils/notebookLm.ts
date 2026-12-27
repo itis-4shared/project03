@@ -1,7 +1,11 @@
 import {
+  QUIZ_TYPES,
   QUIZ_TYPE_LABELS,
+  QUIZ_TYPE_SHORT_LABELS,
   type DayData,
   type QuizResultItem,
+  type QuizType,
+  type WeeklyQuizItem,
 } from '../types/study';
 import { stripRubyMarkup } from './rubyParser';
 import { getTodayDateString } from './storage';
@@ -10,6 +14,30 @@ function plainText(input: string): string {
   return input
     .replace(/<\/?u>/g, '')
     .replace(/([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〆〇]+)\[[^\[\]\n]+\]/g, '$1');
+}
+
+export interface QuizTypeSummaryRow {
+  type: QuizType;
+  label: string;
+  attempts: number;
+  correct: number;
+  ratePct: string;
+}
+
+export function summarizeByQuizType(results: QuizResultItem[]): QuizTypeSummaryRow[] {
+  return QUIZ_TYPES.map((type) => {
+    const bucket = results.filter((r) => r.type === type);
+    const attempts = bucket.length;
+    const correct = bucket.filter((r) => r.isCorrect).length;
+    const ratePct = attempts > 0 ? ((correct / attempts) * 100).toFixed(0) : '-';
+    return {
+      type,
+      label: QUIZ_TYPE_SHORT_LABELS[type],
+      attempts,
+      correct,
+      ratePct,
+    };
+  });
 }
 
 export function buildOneLineSyncText(
@@ -73,6 +101,90 @@ export function buildNotebookLmMarkdown(
     '',
     '## 3. 정답률 기록 동기화',
     buildOneLineSyncText(dayData, results, dateString)
+  );
+
+  return lines.join('\n');
+}
+
+export function buildWeeklyOneLineSyncText(params: {
+  dateString: string;
+  title: string;
+  results: QuizResultItem[];
+}): string {
+  const { dateString, title, results } = params;
+  const summaryParts = results.map(
+    (item) =>
+      `${item.targetWord}(${item.targetReading}/${item.targetMeaning}): ${
+        item.isCorrect ? 'O' : 'X'
+      }`
+  );
+  return `노트북 정답률 기록 업데이트해줘 [${dateString} ${title}] ${summaryParts.join(', ')}`;
+}
+
+export function buildWeeklyNotebookLmMarkdown(params: {
+  weekId: string;
+  dateString: string;
+  sourceDays: number[];
+  title: string;
+  results: QuizResultItem[];
+  quizMap?: Map<number, WeeklyQuizItem>;
+}): string {
+  const { weekId, dateString, sourceDays, title, results, quizMap } = params;
+  const correctCount = results.filter((r) => r.isCorrect).length;
+  const totalCount = results.length;
+  const accuracyPct =
+    totalCount > 0 ? ((correctCount / totalCount) * 100).toFixed(1) : '0.0';
+  const missed = results.filter((r) => !r.isCorrect);
+
+  const sortedDays = [...sourceDays].sort((a, b) => a - b);
+  const rangeLabel =
+    sortedDays.length === 0
+      ? '최근 오답·학습 단어'
+      : sortedDays.length === 1
+        ? `Day ${sortedDays[0]}`
+        : `Day ${sortedDays[0]}~${sortedDays[sortedDays.length - 1]}`;
+
+  const typeRows = summarizeByQuizType(results);
+
+  const lines: string[] = [
+    `# JLPT N3 Weekly Quiz 복습 결과 (${weekId} / ${dateString})`,
+    '',
+    '## 1. 출제 범위 및 5대 유형별 정답률 요약',
+    `- **출제 범위**: ${rangeLabel}`,
+    `- **총점**: ${correctCount}/${totalCount} (${accuracyPct}%)`,
+    '',
+    '| 유형 | 정답 / 문항 | 정답률 |',
+    '| --- | --- | --- |',
+  ];
+
+  for (const row of typeRows) {
+    const pctText = row.attempts > 0 ? `${row.ratePct}%` : '-';
+    lines.push(`| ${row.label} | ${row.correct} / ${row.attempts} | ${pctText} |`);
+  }
+
+  lines.push('', '## 2. 오답 문항 및 취약 단어 복습 노트', '');
+  if (missed.length === 0) {
+    lines.push('- 전 문항 정답! 이번 주간 복습에 오답이 없습니다.');
+  } else {
+    for (const item of missed) {
+      const refQuiz = quizMap?.get(item.quizId);
+      lines.push(
+        `- **${item.targetWord} (${item.targetReading})** — ${item.targetMeaning} [${QUIZ_TYPE_LABELS[item.type]}]`
+      );
+      lines.push(
+        `  - 내 선택: ${plainText(item.selectedText)} / 정답: ${plainText(item.correctText)}`
+      );
+      if (refQuiz?.translation_ko) {
+        lines.push(`  - 번역: ${stripRubyMarkup(refQuiz.translation_ko)}`);
+      }
+      lines.push(`  - 해설: ${stripRubyMarkup(item.explanation_ko)}`);
+    }
+  }
+
+  lines.push(
+    '',
+    '## 3. 정답률 기록 동기화',
+    buildWeeklyOneLineSyncText({ dateString, title, results })
   );
 
   return lines.join('\n');

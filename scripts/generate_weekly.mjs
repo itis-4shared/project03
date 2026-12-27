@@ -1,0 +1,627 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { detectKoreanPronunciation, getKstDateString } from './generate_daily.mjs';
+
+const ROOT_DIR = process.cwd();
+const DATA_DIR = path.join(ROOT_DIR, 'public', 'data');
+const INDEX_PATH = path.join(DATA_DIR, 'index.json');
+const WEEKLY_DIR = path.join(DATA_DIR, 'weekly');
+const WEEKLY_INDEX_PATH = path.join(WEEKLY_DIR, 'index.json');
+
+const REQUIRED_QUIZ_TYPES = [
+  'kanji_reading',
+  'kanji_writing',
+  'context_usage',
+  'synonym',
+  'grammar_usage',
+];
+
+const PURE_HIRAGANA_RE = /^[\u3041-\u3096ー]+$/;
+const HANGUL_ANY_RE = /[가-힣ㄱ-ㅎㅏ-ㅣ]/;
+const KANJI_CHAR_RE = /[\u4E00-\u9FFF\u3400-\u4DBF々ヶ]/g;
+const RUBY_TOKEN_RE = /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〆〇]+)\[([^\[\]\n]+)\]/g;
+
+function findBareKanji(text) {
+  const stripped = String(text ?? '').replace(RUBY_TOKEN_RE, '');
+  return stripped.match(KANJI_CHAR_RE) ?? [];
+}
+
+/**
+ * Computes ISO-8601 week identifier (YYYY-Www) for a YYYY-MM-DD date string.
+ * Example: "2026-12-27" (Sunday) -> "2026-W52".
+ */
+export function getIsoWeekId(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((dt - yearStart) / 86400000 + 1) / 7);
+  return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function validateWeeklyData(
+  data,
+  {
+    expectedWeekId = null,
+    expectedDate = null,
+    validWordIds = null,
+    expectedQuizCount = 10,
+  } = {}
+) {
+  const errors = [];
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return ['최상위 JSON이 객체가 아닙니다.'];
+  }
+
+  if (typeof data.week_id !== 'string' || !/^\d{4}-W\d{2}$/.test(data.week_id)) {
+    errors.push(`week_id는 YYYY-Www 형식이어야 합니다. (현재: ${String(data.week_id)})`);
+  } else if (expectedWeekId && data.week_id !== expectedWeekId) {
+    errors.push(`week_id가 예상 값(${expectedWeekId})과 다릅니다. (현재: ${data.week_id})`);
+  }
+
+  if (typeof data.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(data.date)) {
+    errors.push(`date는 YYYY-MM-DD 형식이어야 합니다. (현재: ${String(data.date)})`);
+  } else if (expectedDate && data.date !== expectedDate) {
+    errors.push(`date가 예상 값(${expectedDate})과 다릅니다. (현재: ${data.date})`);
+  }
+
+  if (typeof data.title !== 'string' || !data.title.trim()) {
+    errors.push('title이 비어 있습니다.');
+  }
+
+  if (!Array.isArray(data.source_days) || data.source_days.length === 0) {
+    errors.push('source_days는 최소 1개 이상의 Day 번호 배열이어야 합니다.');
+  } else if (!data.source_days.every((d) => Number.isInteger(d) && d > 0)) {
+    errors.push('source_days 항목은 모두 양의 정수여야 합니다.');
+  }
+
+  if (!Array.isArray(data.quizzes) || data.quizzes.length !== expectedQuizCount) {
+    errors.push(
+      `quizzes는 정확히 ${expectedQuizCount}문항이어야 합니다. (현재: ${
+        Array.isArray(data.quizzes) ? data.quizzes.length : 'not-array'
+      })`
+    );
+  }
+
+  const perTypeTarget = expectedQuizCount / REQUIRED_QUIZ_TYPES.length;
+  const typeCounts = Object.fromEntries(REQUIRED_QUIZ_TYPES.map((t) => [t, 0]));
+  const seenIds = new Set();
+
+  if (Array.isArray(data.quizzes)) {
+    data.quizzes.forEach((quiz, idx) => {
+      const prefix = `quizzes[${idx}]`;
+      if (!quiz || typeof quiz !== 'object') {
+        errors.push(`${prefix}: 객체가 아닙니다.`);
+        return;
+      }
+
+      if (typeof quiz.id !== 'number' || !Number.isInteger(quiz.id)) {
+        errors.push(`${prefix}.id는 정수여야 합니다.`);
+      } else if (seenIds.has(quiz.id)) {
+        errors.push(`${prefix}.id 중복: ${quiz.id}`);
+      } else {
+        seenIds.add(quiz.id);
+      }
+
+      if (!REQUIRED_QUIZ_TYPES.includes(quiz.type)) {
+        errors.push(`${prefix}.type이 유효하지 않습니다: ${String(quiz.type)}`);
+      } else {
+        typeCounts[quiz.type] += 1;
+      }
+
+      if (typeof quiz.target_word_id !== 'string' || !quiz.target_word_id.trim()) {
+        errors.push(`${prefix}.target_word_id가 비어 있습니다.`);
+      } else if (validWordIds && !validWordIds.has(quiz.target_word_id)) {
+        errors.push(
+          `${prefix}.target_word_id(${quiz.target_word_id})가 최근 7일 단어 목록에 없습니다.`
+        );
+      }
+
+      if (typeof quiz.targetWord !== 'string' || !quiz.targetWord.trim()) {
+        errors.push(`${prefix}.targetWord가 비어 있습니다.`);
+      } else if (HANGUL_ANY_RE.test(quiz.targetWord)) {
+        errors.push(`${prefix}.targetWord에 한글이 포함되었습니다.`);
+      }
+
+      if (typeof quiz.targetReading !== 'string' || !PURE_HIRAGANA_RE.test(quiz.targetReading)) {
+        errors.push(
+          `${prefix}.targetReading은 순수 히라가나여야 합니다. (현재: ${String(quiz.targetReading)})`
+        );
+      }
+
+      if (typeof quiz.targetMeaning !== 'string' || !quiz.targetMeaning.trim()) {
+        errors.push(`${prefix}.targetMeaning이 비어 있습니다.`);
+      } else {
+        errors.push(
+          ...detectKoreanPronunciation(quiz.targetMeaning, `${prefix}.targetMeaning`)
+        );
+      }
+
+      if (typeof quiz.instruction_ko !== 'string' || !quiz.instruction_ko.trim()) {
+        errors.push(`${prefix}.instruction_ko가 비어 있습니다.`);
+      }
+
+      if (typeof quiz.translation_ko !== 'string' || !quiz.translation_ko.trim()) {
+        errors.push(`${prefix}.translation_ko가 비어 있습니다.`);
+      } else {
+        errors.push(
+          ...detectKoreanPronunciation(quiz.translation_ko, `${prefix}.translation_ko`)
+        );
+      }
+
+      if (typeof quiz.explanation_ko !== 'string' || !quiz.explanation_ko.trim()) {
+        errors.push(`${prefix}.explanation_ko가 비어 있습니다.`);
+      } else {
+        errors.push(
+          ...detectKoreanPronunciation(quiz.explanation_ko, `${prefix}.explanation_ko`)
+        );
+      }
+
+      if (typeof quiz.prompt_ruby !== 'string' || !quiz.prompt_ruby.trim()) {
+        errors.push(`${prefix}.prompt_ruby가 비어 있습니다.`);
+      } else {
+        if (HANGUL_ANY_RE.test(quiz.prompt_ruby)) {
+          errors.push(`${prefix}.prompt_ruby에 한글이 포함되었습니다.`);
+        }
+        errors.push(...detectKoreanPronunciation(quiz.prompt_ruby, `${prefix}.prompt_ruby`));
+
+        if (quiz.type === 'kanji_reading') {
+          const uMatch = quiz.prompt_ruby.match(/<u>([\s\S]*?)<\/u>/);
+          if (!uMatch) {
+            errors.push(`${prefix}.prompt_ruby: kanji_reading 유형은 <u>한자</u> 밑줄이 필요합니다.`);
+          } else if (uMatch[1].includes('[') || uMatch[1].includes(']')) {
+            errors.push(
+              `${prefix}.prompt_ruby: kanji_reading의 <u>...</u> 안에는 후리가나([읽기])를 넣으면 안 됩니다.`
+            );
+          }
+          const outside = quiz.prompt_ruby.replace(/<u>[\s\S]*?<\/u>/g, '');
+          const bareOutside = findBareKanji(outside);
+          if (bareOutside.length > 0) {
+            errors.push(
+              `${prefix}.prompt_ruby: 밑줄 외 한자에 후리가나가 누락되었습니다: ${bareOutside.join('')}`
+            );
+          }
+        } else {
+          if (quiz.type === 'kanji_writing') {
+            const uMatch = quiz.prompt_ruby.match(/<u>([\s\S]*?)<\/u>/);
+            if (!uMatch) {
+              errors.push(
+                `${prefix}.prompt_ruby: kanji_writing 유형은 <u>히라가나</u> 밑줄이 필요합니다.`
+              );
+            } else if (!PURE_HIRAGANA_RE.test(uMatch[1])) {
+              errors.push(
+                `${prefix}.prompt_ruby: kanji_writing의 <u>...</u> 안은 순수 히라가나여야 합니다. (${uMatch[1]})`
+              );
+            }
+          }
+          const bare = findBareKanji(quiz.prompt_ruby);
+          if (bare.length > 0) {
+            errors.push(
+              `${prefix}.prompt_ruby에 후리가나가 누락된 한자가 있습니다: ${bare.join('')}`
+            );
+          }
+        }
+      }
+
+      if (!Array.isArray(quiz.choices) || quiz.choices.length !== 4) {
+        errors.push(`${prefix}.choices는 정확히 4개여야 합니다.`);
+      } else {
+        if (new Set(quiz.choices).size !== 4) {
+          errors.push(`${prefix}.choices에 중복된 보기가 있습니다.`);
+        }
+        quiz.choices.forEach((choice, cIdx) => {
+          if (typeof choice !== 'string' || !choice.trim()) {
+            errors.push(`${prefix}.choices[${cIdx}]가 비어 있습니다.`);
+            return;
+          }
+          if (HANGUL_ANY_RE.test(choice)) {
+            errors.push(`${prefix}.choices[${cIdx}]에 한글이 포함되었습니다.`);
+          }
+          errors.push(...detectKoreanPronunciation(choice, `${prefix}.choices[${cIdx}]`));
+
+          if (quiz.type === 'kanji_reading' && !PURE_HIRAGANA_RE.test(choice)) {
+            errors.push(
+              `${prefix}.choices[${cIdx}]: kanji_reading 보기는 순수 히라가나여야 합니다. (${choice})`
+            );
+          } else if (
+            quiz.type === 'kanji_writing' &&
+            (choice.includes('[') || choice.includes(']'))
+          ) {
+            errors.push(
+              `${prefix}.choices[${cIdx}]: kanji_writing 보기에 후리가나를 넣으면 안 됩니다. (${choice})`
+            );
+          } else if (
+            quiz.type === 'context_usage' ||
+            quiz.type === 'synonym' ||
+            quiz.type === 'grammar_usage'
+          ) {
+            const bare = findBareKanji(choice);
+            if (bare.length > 0) {
+              errors.push(
+                `${prefix}.choices[${cIdx}]에 후리가나가 누락된 한자가 있습니다: ${bare.join('')}`
+              );
+            }
+          }
+        });
+      }
+
+      if (
+        !Number.isInteger(quiz.answer_index) ||
+        quiz.answer_index < 0 ||
+        quiz.answer_index > 3
+      ) {
+        errors.push(
+          `${prefix}.answer_index는 0~3 사이의 정수여야 합니다. (현재: ${String(quiz.answer_index)})`
+        );
+      }
+
+      if (quiz.choice_details_ko !== undefined) {
+        if (!Array.isArray(quiz.choice_details_ko) || quiz.choice_details_ko.length !== 4) {
+          errors.push(`${prefix}.choice_details_ko는 4개여야 합니다.`);
+        } else {
+          quiz.choice_details_ko.forEach((detail, dIdx) => {
+            if (typeof detail !== 'string' || !detail.trim()) {
+              errors.push(`${prefix}.choice_details_ko[${dIdx}]가 비어 있습니다.`);
+              return;
+            }
+            errors.push(
+              ...detectKoreanPronunciation(detail, `${prefix}.choice_details_ko[${dIdx}]`)
+            );
+          });
+        }
+      }
+    });
+  }
+
+  for (const type of REQUIRED_QUIZ_TYPES) {
+    if (typeCounts[type] !== perTypeTarget) {
+      errors.push(
+        `퀴즈 유형 ${type}는 정확히 ${perTypeTarget}문항이어야 합니다. (현재: ${typeCounts[type]})`
+      );
+    }
+  }
+
+  return errors;
+}
+
+export function buildWeeklyPrompt({
+  weekId,
+  targetDate,
+  sourceDays,
+  wordPool,
+  quizCount = 10,
+  previousErrors = [],
+}) {
+  const perType = quizCount / REQUIRED_QUIZ_TYPES.length;
+  const wordListText = wordPool
+    .map(
+      (w) =>
+        `- id: "${w.id}" | 단어: ${w.kanji} | 읽기: ${w.reading} | 뜻: ${w.meaning_ko} (Day ${w.day})`
+    )
+    .join('\n');
+
+  const feedbackBlock =
+    previousErrors.length > 0
+      ? `\n\n[이전 시도 검증 실패 항목 — 반드시 모두 수정하세요]\n${previousErrors
+          .map((e, i) => `${i + 1}. ${e}`)
+          .join('\n')}\n`
+      : '';
+
+  return `당신은 JLPT N3 주간 종합 복습 퀴즈 출제 전문가입니다.
+최근 학습 단어에서 ${weekId} (${targetDate}, 일요일) 주간 복습 퀴즈 JSON 1개를 생성하세요.
+
+[출제 대상 최근 7일 단어 목록]
+${wordListText}
+
+[필수 규칙]
+1. 출력은 순수 JSON 객체 1개만 반환 (코드펜스 금지).
+2. 출제 문항 수는 정확히 ${quizCount}문항이며, 아래 5대 유형을 각 ${perType}문항씩 고르게 출제합니다:
+   - \`kanji_reading\`: \`<u>한자</u>\` 밑줄 안에는 후리가나([읽기]) 금지, \`choices\`는 순수 히라가나 4개
+   - \`kanji_writing\`: \`<u>히라가나</u>\` 밑줄, \`choices\`는 한자 표기 4개(후리가나 금지)
+   - \`context_usage\`: \`（　　）\` 빈칸 문맥 규정, 모든 한자 후리가나 포함
+   - \`synonym\`: \`<u>...</u>\` 유의어, 모든 한자 후리가나 포함
+   - \`grammar_usage\`: 제시어 올바른 용법 예문 고르기, 모든 한자 후리가나 포함
+3. **기존 일일 퀴즈와 겹치지 않는 새로운 실전 예문**을 작성하세요.
+4. **한국어 발음 표기 절대 금지**: 일본어 발음을 한글(예: 아리가또, 발음: 카이삿츠)로 적지 마세요.
+5. \`target_word_id\`는 위 목록의 \`id\` 중 하나를 정확히 사용하고, \`targetWord\`, \`targetReading\`, \`targetMeaning\`도 일치시키세요.
+6. 모든 문항에 \`translation_ko\`(지문 전체 한국어 번역), \`explanation_ko\`(정답·오답 상세 해설), \`choice_details_ko\`(4개 보기별 상세 해설)를 포함하세요.
+
+[JSON 스키마]
+{
+  "week_id": "${weekId}",
+  "date": "${targetDate}",
+  "title": "JLPT N3 ${weekId} 주간 종합 복습 퀴즈",
+  "source_days": ${JSON.stringify(sourceDays)},
+  "quizzes": [
+    {
+      "id": 1,
+      "type": "kanji_reading | kanji_writing | context_usage | synonym | grammar_usage",
+      "target_word_id": "위 목록의 id",
+      "targetWord": "한자단어",
+      "targetReading": "순수히라가나",
+      "targetMeaning": "한국어 뜻",
+      "instruction_ko": "한국어 지시문",
+      "prompt_ruby": "문제 지문",
+      "choices": ["보기1", "보기2", "보기3", "보기4"],
+      "answer_index": 0,
+      "translation_ko": "지문 전체 한국어 번역",
+      "explanation_ko": "핵심 해설",
+      "choice_details_ko": ["보기1 해설", "보기2 해설", "보기3 해설", "보기4 해설"]
+    }
+  ]
+}${feedbackBlock}`;
+}
+
+async function callGemini({ apiKey, model, prompt }) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: 0.7,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Gemini API HTTP ${response.status}: ${errText.slice(0, 500)}`);
+  }
+
+  const payload = await response.json();
+  const rawText = payload?.candidates?.[0]?.content?.parts
+    ?.map((p) => p.text ?? '')
+    .join('')
+    .trim();
+
+  if (!rawText) {
+    throw new Error('Gemini API 응답에서 텍스트를 찾지 못했습니다.');
+  }
+
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  return JSON.parse(cleaned);
+}
+
+async function readJsonFile(filePath, fallback = null) {
+  try {
+    const content = await fs.readFile(filePath, 'utf8');
+    return JSON.parse(content);
+  } catch (err) {
+    if (fallback !== null && err && err.code === 'ENOENT') {
+      return fallback;
+    }
+    throw err;
+  }
+}
+
+function parseCliArgs(argv) {
+  const args = { validateOnly: null, dryRun: false, force: false };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--validate-only') {
+      args.validateOnly = argv[i + 1] ?? '';
+      i += 1;
+    } else if (argv[i] === '--dry-run') {
+      args.dryRun = true;
+    } else if (argv[i] === '--force') {
+      args.force = true;
+    }
+  }
+  return args;
+}
+
+async function loadRecentWordPool(indexData) {
+  const recentEntries = (indexData.days ?? []).slice(-7);
+  const sourceDays = [];
+  const wordPool = [];
+
+  for (const entry of recentEntries) {
+    const dayPath = path.join(ROOT_DIR, 'public', entry.file);
+    const dayData = await readJsonFile(dayPath);
+    sourceDays.push(dayData.day);
+    for (const w of dayData.words ?? []) {
+      wordPool.push({
+        day: dayData.day,
+        id: w.id,
+        kanji: w.kanji,
+        reading: w.reading,
+        meaning_ko: w.meaning_ko,
+      });
+    }
+  }
+
+  return { sourceDays, wordPool };
+}
+
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2));
+  const indexData = await readJsonFile(INDEX_PATH);
+  const quizCount =
+    Number.parseInt(process.env.WEEKLY_QUIZ_COUNT ?? '10', 10) === 5 ? 5 : 10;
+
+  if (args.validateOnly !== null) {
+    if (!args.validateOnly) {
+      console.error('Error: --validate-only requires a file path.');
+      process.exit(1);
+    }
+    const targetPath = path.resolve(ROOT_DIR, args.validateOnly);
+    const weeklyData = await readJsonFile(targetPath);
+
+    // Load referenced source_days word IDs when available
+    const validWordIds = new Set();
+    for (const dayNum of weeklyData.source_days ?? []) {
+      const entry = (indexData.days ?? []).find((d) => d.day === dayNum);
+      if (!entry) continue;
+      const dayJson = await readJsonFile(path.join(ROOT_DIR, 'public', entry.file), null);
+      if (dayJson?.words) {
+        for (const w of dayJson.words) validWordIds.add(w.id);
+      }
+    }
+
+    const errors = validateWeeklyData(weeklyData, {
+      validWordIds: validWordIds.size > 0 ? validWordIds : null,
+      expectedQuizCount: Array.isArray(weeklyData.quizzes)
+        ? weeklyData.quizzes.length === 5
+          ? 5
+          : 10
+        : 10,
+    });
+
+    if (errors.length > 0) {
+      console.error(
+        `Validation FAILED for ${args.validateOnly} (${errors.length} error(s)):`
+      );
+      errors.forEach((e) => console.error(`  - ${e}`));
+      process.exit(1);
+    }
+    console.log(
+      `Validation PASSED: ${args.validateOnly} (${weeklyData.week_id}, ${weeklyData.quizzes.length} quizzes)`
+    );
+    return;
+  }
+
+  const targetDate = process.env.TARGET_DATE?.trim() || getKstDateString();
+  const weekId = getIsoWeekId(targetDate);
+  const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+  const maxRetries = Math.max(1, Number.parseInt(process.env.MAX_RETRIES ?? '3', 10) || 3);
+
+  const weeklyIndex = await readJsonFile(WEEKLY_INDEX_PATH, {
+    latestWeekId: '',
+    weeks: [],
+  });
+
+  const existing = weeklyIndex.weeks.find((w) => w.week_id === weekId);
+  if (existing && !args.force) {
+    console.log(
+      `Already generated for ${weekId} (${existing.file}). Skipping.`
+    );
+    return;
+  }
+
+  const { sourceDays, wordPool } = await loadRecentWordPool(indexData);
+  const validWordIds = new Set(wordPool.map((w) => w.id));
+  const relativeFile = `data/weekly/week-${weekId}.json`;
+  const outputPath = path.join(WEEKLY_DIR, `week-${weekId}.json`);
+
+  if (args.dryRun) {
+    console.log('[DRY RUN] Weekly quiz generation plan:');
+    console.log(`  - week_id: ${weekId}`);
+    console.log(`  - targetDate (KST): ${targetDate}`);
+    console.log(`  - source_days: [${sourceDays.join(', ')}]`);
+    console.log(`  - wordPool count: ${wordPool.length}`);
+    console.log(`  - quizCount: ${quizCount}`);
+    console.log(`  - model: ${model}`);
+    console.log(`  - outputPath: public/${relativeFile}`);
+    return;
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    console.error('Error: GEMINI_API_KEY environment variable is required.');
+    process.exit(1);
+  }
+
+  let previousErrors = [];
+  let validData = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    console.log(
+      `[Attempt ${attempt}/${maxRetries}] Generating Weekly Quiz ${weekId} (${targetDate}) using ${model}...`
+    );
+    const prompt = buildWeeklyPrompt({
+      weekId,
+      targetDate,
+      sourceDays,
+      wordPool,
+      quizCount,
+      previousErrors,
+    });
+
+    let candidate;
+    try {
+      candidate = await callGemini({ apiKey, model, prompt });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`  API/JSON error: ${msg}`);
+      previousErrors = [`응답 파싱/호출 오류: ${msg}`];
+      continue;
+    }
+
+    const errors = validateWeeklyData(candidate, {
+      expectedWeekId: weekId,
+      expectedDate: targetDate,
+      validWordIds,
+      expectedQuizCount: quizCount,
+    });
+
+    if (errors.length === 0) {
+      validData = candidate;
+      console.log(`  Validation PASSED on attempt ${attempt}!`);
+      break;
+    }
+
+    console.warn(`  Validation failed (${errors.length} error(s)). Retrying...`);
+    errors.forEach((e) => console.warn(`    - ${e}`));
+    previousErrors = errors;
+  }
+
+  if (!validData) {
+    console.error(`Failed to generate valid weekly quiz after ${maxRetries} attempts.`);
+    process.exit(1);
+  }
+
+  await fs.mkdir(WEEKLY_DIR, { recursive: true });
+  await fs.writeFile(outputPath, `${JSON.stringify(validData, null, 2)}\n`, 'utf8');
+
+  const newEntry = {
+    week_id: weekId,
+    date: targetDate,
+    file: relativeFile,
+    source_days: validData.source_days,
+    title: validData.title,
+    quizCount: validData.quizzes.length,
+  };
+
+  const filteredWeeks = weeklyIndex.weeks.filter((w) => w.week_id !== weekId);
+  const updatedWeeks = [...filteredWeeks, newEntry].sort((a, b) =>
+    a.week_id.localeCompare(b.week_id)
+  );
+  const updatedWeeklyIndex = {
+    latestWeekId: updatedWeeks[updatedWeeks.length - 1].week_id,
+    weeks: updatedWeeks,
+  };
+
+  await fs.writeFile(
+    WEEKLY_INDEX_PATH,
+    `${JSON.stringify(updatedWeeklyIndex, null, 2)}\n`,
+    'utf8'
+  );
+  console.log(
+    `Saved public/${relativeFile} and updated public/data/weekly/index.json.`
+  );
+}
+
+const isMainModule =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

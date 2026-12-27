@@ -5,12 +5,28 @@ export type QuizType =
   | 'synonym'
   | 'grammar_usage';
 
+export const QUIZ_TYPES: readonly QuizType[] = [
+  'kanji_reading',
+  'kanji_writing',
+  'context_usage',
+  'synonym',
+  'grammar_usage',
+];
+
 export const QUIZ_TYPE_LABELS: Record<QuizType, string> = {
   kanji_reading: '유형 1 · 한자 읽기',
   kanji_writing: '유형 2 · 한자 표기',
   context_usage: '유형 3 · 문맥 규정',
   synonym: '유형 4 · 유의어',
   grammar_usage: '유형 5 · 용법',
+};
+
+export const QUIZ_TYPE_SHORT_LABELS: Record<QuizType, string> = {
+  kanji_reading: '한자 읽기',
+  kanji_writing: '한자 표기',
+  context_usage: '문맥 규정',
+  synonym: '유의어',
+  grammar_usage: '용법',
 };
 
 export interface WordExample {
@@ -68,6 +84,44 @@ export interface ContentIndex {
   studiedWords: string[];
 }
 
+export interface WeeklyQuizItem {
+  id: number;
+  type: QuizType;
+  target_word_id: string;
+  targetWord: string;
+  targetReading: string;
+  targetMeaning: string;
+  instruction_ko: string;
+  prompt_ruby: string;
+  choices: string[];
+  answer_index: number;
+  translation_ko: string;
+  explanation_ko: string;
+  choice_details_ko?: string[];
+}
+
+export interface WeeklyQuizData {
+  week_id: string;
+  date: string;
+  title: string;
+  source_days: number[];
+  quizzes: WeeklyQuizItem[];
+}
+
+export interface WeeklyIndexEntry {
+  week_id: string;
+  date: string;
+  file: string;
+  source_days: number[];
+  title: string;
+  quizCount: number;
+}
+
+export interface WeeklyIndex {
+  latestWeekId: string;
+  weeks: WeeklyIndexEntry[];
+}
+
 export interface AccuracyLogEntry {
   word: string;
   reading: string;
@@ -80,6 +134,15 @@ export interface AccuracyLogEntry {
 }
 
 export type AccuracyLogMap = Record<string, AccuracyLogEntry>;
+
+export interface TypeAccuracyEntry {
+  attempts: number;
+  correct: number;
+  wrong: number;
+  lastDate: string | null;
+}
+
+export type TypeAccuracyMap = Record<QuizType, TypeAccuracyEntry>;
 
 export interface QuizResultItem {
   quizId: number;
@@ -100,6 +163,19 @@ export interface QuizResultRecord {
   correctCount: number;
   totalCount: number;
   missedWordIds: string[];
+  items: QuizResultItem[];
+}
+
+export type WeeklyQuizMode = 'official' | 'recent_wrong';
+
+export interface WeeklyQuizResultRecord {
+  weekId: string;
+  date: string;
+  sourceDays: number[];
+  mode: WeeklyQuizMode;
+  completedAt: string;
+  correctCount: number;
+  totalCount: number;
   items: QuizResultItem[];
 }
 
@@ -127,4 +203,4 @@ export interface SrsCardState {
 
 export type SrsStateMap = Record<string, SrsCardState>;
 
-export type ActiveTab = 'study' | 'quiz' | 'srs' | 'stats';
+export type ActiveTab = 'study' | 'quiz' | 'weekly' | 'srs' | 'stats';

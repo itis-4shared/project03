@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: ["Generate Daily JLPT N3 Content"]
+    workflows: ["Generate Daily JLPT N3 Content", "Generate Weekly JLPT N3 Quiz"]
     types: [completed]
   workflow_dispatch:
 

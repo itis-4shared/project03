@@ -1,12 +1,15 @@
 import { INITIAL_ACCURACY_SEED } from '../data/initialAccuracySeed';
-import type {
-  AccuracyLogMap,
-  QuizResultItem,
-  QuizResultRecord,
-  SrsRating,
-  SrsStateMap,
-  UserSettings,
-  WordItem,
+import {
+  QUIZ_TYPES,
+  type AccuracyLogMap,
+  type QuizResultItem,
+  type QuizResultRecord,
+  type SrsRating,
+  type SrsStateMap,
+  type TypeAccuracyMap,
+  type UserSettings,
+  type WeeklyQuizResultRecord,
+  type WordItem,
 } from '../types/study';
 import { createSrsCard, getLocalToday, reviewSrsCard } from './srs';
 
@@ -54,6 +57,8 @@ export function setStorageAdapter(adapter: StorageAdapter): void {
 
 export const ACCURACY_LOG_KEY = 'jlpt_n3_accuracy_log';
 export const QUIZ_HISTORY_KEY = 'jlpt_n3_quiz_history';
+export const WEEKLY_HISTORY_KEY = 'jlpt_n3_weekly_history';
+export const TYPE_ACCURACY_KEY = 'jlpt_n3_type_accuracy_log';
 export const CHECKED_WORDS_KEY = 'jlpt_n3_checked_words';
 export const SETTINGS_KEY = 'jlpt_n3_settings';
 export const SRS_STATE_KEY = 'jlpt_n3_srs_state';
@@ -64,6 +69,16 @@ function cloneSeed(): AccuracyLogMap {
     copy[key] = { ...entry };
   }
   return copy;
+}
+
+export function createEmptyTypeAccuracy(): TypeAccuracyMap {
+  return {
+    kanji_reading: { attempts: 0, correct: 0, wrong: 0, lastDate: null },
+    kanji_writing: { attempts: 0, correct: 0, wrong: 0, lastDate: null },
+    context_usage: { attempts: 0, correct: 0, wrong: 0, lastDate: null },
+    synonym: { attempts: 0, correct: 0, wrong: 0, lastDate: null },
+    grammar_usage: { attempts: 0, correct: 0, wrong: 0, lastDate: null },
+  };
 }
 
 export function getTodayDateString(): string {
@@ -95,12 +110,15 @@ export function saveAccuracyLog(log: AccuracyLogMap): void {
 }
 
 export function recordQuizToAccuracyLog(
-  day: number,
+  dayOrLabel: number | string,
   items: QuizResultItem[]
 ): AccuracyLogMap {
   const log = loadAccuracyLog();
   const today = getTodayDateString();
-  const dayLabel = `Day ${day} 복습 퀴즈`;
+  const label =
+    typeof dayOrLabel === 'number' ? `Day ${dayOrLabel} 복습 퀴즈` : dayOrLabel;
+  const dedupeToken =
+    typeof dayOrLabel === 'number' ? `Day ${dayOrLabel}` : dayOrLabel;
 
   for (const item of items) {
     const key = item.targetWord;
@@ -113,12 +131,12 @@ export function recordQuizToAccuracyLog(
         correct: 0,
         wrong: 0,
         lastDate: today,
-        note: dayLabel,
+        note: label,
       };
     } else {
       const existingNote = log[key].note ?? '';
-      if (!existingNote.includes(`Day ${day}`)) {
-        log[key].note = existingNote ? `${existingNote} · ${dayLabel}` : dayLabel;
+      if (!existingNote.includes(dedupeToken)) {
+        log[key].note = existingNote ? `${existingNote} · ${label}` : label;
       }
     }
 
@@ -133,6 +151,53 @@ export function recordQuizToAccuracyLog(
 
   saveAccuracyLog(log);
   return log;
+}
+
+export function loadTypeAccuracy(): TypeAccuracyMap {
+  const empty = createEmptyTypeAccuracy();
+  const raw = activeAdapter.getItem(TYPE_ACCURACY_KEY);
+  if (!raw) return empty;
+  try {
+    const parsed = JSON.parse(raw) as Partial<TypeAccuracyMap>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const type of QUIZ_TYPES) {
+        const entry = parsed[type];
+        if (entry && typeof entry === 'object') {
+          empty[type] = {
+            attempts: Number(entry.attempts) || 0,
+            correct: Number(entry.correct) || 0,
+            wrong: Number(entry.wrong) || 0,
+            lastDate: typeof entry.lastDate === 'string' ? entry.lastDate : null,
+          };
+        }
+      }
+      return empty;
+    }
+  } catch {
+    // fallback to empty
+  }
+  return empty;
+}
+
+export function saveTypeAccuracy(map: TypeAccuracyMap): void {
+  activeAdapter.setItem(TYPE_ACCURACY_KEY, JSON.stringify(map));
+}
+
+export function recordQuizToTypeAccuracy(items: QuizResultItem[]): TypeAccuracyMap {
+  const map = loadTypeAccuracy();
+  const today = getTodayDateString();
+
+  for (const item of items) {
+    const bucket = map[item.type];
+    if (!bucket) continue;
+    bucket.attempts += 1;
+    if (item.isCorrect) bucket.correct += 1;
+    else bucket.wrong += 1;
+    bucket.lastDate = today;
+  }
+
+  saveTypeAccuracy(map);
+  return map;
 }
 
 export function loadQuizHistory(): QuizResultRecord[] {
@@ -150,6 +215,26 @@ export function saveQuizResult(record: QuizResultRecord): QuizResultRecord[] {
   const history = loadQuizHistory();
   const next = [record, ...history].slice(0, 50);
   activeAdapter.setItem(QUIZ_HISTORY_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function loadWeeklyHistory(): WeeklyQuizResultRecord[] {
+  const raw = activeAdapter.getItem(WEEKLY_HISTORY_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as WeeklyQuizResultRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveWeeklyResult(
+  record: WeeklyQuizResultRecord
+): WeeklyQuizResultRecord[] {
+  const history = loadWeeklyHistory();
+  const next = [record, ...history].slice(0, 50);
+  activeAdapter.setItem(WEEKLY_HISTORY_KEY, JSON.stringify(next));
   return next;
 }
 
@@ -339,6 +424,8 @@ export interface BackupPayload {
   checkedWords: Record<string, string[]>;
   settings: UserSettings;
   srsState?: SrsStateMap;
+  typeAccuracy?: TypeAccuracyMap;
+  weeklyHistory?: WeeklyQuizResultRecord[];
 }
 
 export interface ImportSummary {
@@ -356,6 +443,8 @@ export function exportAllDataJson(): string {
     checkedWords: loadCheckedWordsMap(),
     settings: loadSettings(),
     srsState: loadSrsState(),
+    typeAccuracy: loadTypeAccuracy(),
+    weeklyHistory: loadWeeklyHistory(),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -393,6 +482,17 @@ export function importAllDataJson(json: string): ImportSummary {
     saveSrsState(parsed.srsState);
     hasRecognizedSection = true;
   }
+  if (parsed.typeAccuracy && typeof parsed.typeAccuracy === 'object' && !Array.isArray(parsed.typeAccuracy)) {
+    saveTypeAccuracy({
+      ...createEmptyTypeAccuracy(),
+      ...parsed.typeAccuracy,
+    });
+    hasRecognizedSection = true;
+  }
+  if (Array.isArray(parsed.weeklyHistory)) {
+    activeAdapter.setItem(WEEKLY_HISTORY_KEY, JSON.stringify(parsed.weeklyHistory));
+    hasRecognizedSection = true;
+  }
 
   if (!hasRecognizedSection) {
     throw new Error('복원할 학습 기록 항목을 찾지 못했습니다.');
@@ -401,6 +501,6 @@ export function importAllDataJson(json: string): ImportSummary {
   return {
     accuracyCount: Object.keys(loadAccuracyLog()).length,
     srsCount: Object.keys(loadSrsState()).length,
-    historyCount: loadQuizHistory().length,
+    historyCount: loadQuizHistory().length + loadWeeklyHistory().length,
   };
 }
