@@ -1,7 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { detectKoreanPronunciation, getKstDateString } from './generate_daily.mjs';
+import {
+  annotateKnownWords,
+  detectKoreanPronunciation,
+  getKstDateString,
+} from './generate_daily.mjs';
 
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, 'public', 'data');
@@ -21,6 +25,185 @@ const PURE_HIRAGANA_RE = /^[\u3041-\u3096ー]+$/;
 const HANGUL_ANY_RE = /[가-힣ㄱ-ㅎㅏ-ㅣ]/;
 const KANJI_CHAR_RE = /[\u4E00-\u9FFF\u3400-\u4DBF々ヶ]/g;
 const RUBY_TOKEN_RE = /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〆〇]+)\[([^\[\]\n]+)\]/g;
+
+function stripRubyAndTags(text) {
+  return String(text ?? '')
+    .replace(/<\/?u>/g, '')
+    .replace(RUBY_TOKEN_RE, '$1');
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function annotateOutsideUnderline(text, rubyEntries) {
+  if (typeof text !== 'string' || !text) return text;
+  const parts = text.split(/(<u>[\s\S]*?<\/u>)/g);
+  return parts
+    .map((part) => (part.startsWith('<u>') ? part : annotateKnownWords(part, rubyEntries)))
+    .join('');
+}
+
+export function normalizeWeeklyData(data, { wordPool = [] } = {}) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  const copy = JSON.parse(JSON.stringify(data));
+
+  const byId = new Map();
+  const byKanji = new Map();
+  const byReading = new Map();
+  const rubyEntries = [];
+
+  for (const w of wordPool) {
+    if (w.id) byId.set(w.id, w);
+    if (w.kanji) byKanji.set(w.kanji, w);
+    if (w.reading) byReading.set(w.reading, w);
+    if (w.kanji && w.ruby && w.ruby.includes('[')) {
+      rubyEntries.push([w.kanji, w.ruby]);
+    }
+  }
+
+  if (Array.isArray(copy.quizzes)) {
+    copy.quizzes.forEach((quiz) => {
+      if (!quiz || typeof quiz !== 'object') return;
+      if (typeof quiz.targetWord === 'string') quiz.targetWord = quiz.targetWord.trim();
+      if (typeof quiz.targetReading === 'string') quiz.targetReading = quiz.targetReading.trim();
+
+      let ref = byId.get(quiz.target_word_id);
+      if (!ref && quiz.targetWord) ref = byKanji.get(stripRubyAndTags(quiz.targetWord));
+      if (!ref && quiz.targetReading) ref = byReading.get(quiz.targetReading);
+
+      if (ref) {
+        quiz.target_word_id = ref.id;
+        quiz.targetWord = ref.kanji;
+        quiz.targetReading = ref.reading;
+        quiz.targetMeaning = ref.meaning_ko;
+      }
+
+      if (Array.isArray(quiz.choices)) {
+        quiz.choices = quiz.choices.map((c) => (typeof c === 'string' ? c.trim() : c));
+      }
+
+      if (typeof quiz.prompt_ruby === 'string') {
+        if (quiz.type === 'kanji_reading') {
+          if (/<u>[\s\S]*?<\/u>/.test(quiz.prompt_ruby)) {
+            quiz.prompt_ruby = quiz.prompt_ruby.replace(/<u>([\s\S]*?)<\/u>/g, (_, inner) => {
+              const stripped = inner.replace(RUBY_TOKEN_RE, '$1').replace(/\[[^\[\]\n]*\]/g, '');
+              return `<u>${stripped}</u>`;
+            });
+          } else if (ref) {
+            if (ref.ruby && quiz.prompt_ruby.includes(ref.ruby)) {
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(ref.ruby, `<u>${ref.kanji}</u>`);
+            } else if (quiz.prompt_ruby.includes(ref.kanji)) {
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(ref.kanji, `<u>${ref.kanji}</u>`);
+            }
+          }
+          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+        } else if (quiz.type === 'kanji_writing') {
+          if (Array.isArray(quiz.choices)) {
+            quiz.choices = quiz.choices.map((c) =>
+              typeof c === 'string' ? stripRubyAndTags(c).trim() : c
+            );
+          }
+          if (/<u>[\s\S]*?<\/u>/.test(quiz.prompt_ruby)) {
+            quiz.prompt_ruby = quiz.prompt_ruby.replace(/<u>([\s\S]*?)<\/u>/, (_, inner) => {
+              const stripped = stripRubyAndTags(inner).trim();
+              if (ref && (stripped === ref.kanji || /[\u4E00-\u9FFF]/.test(stripped))) {
+                return `<u>${ref.reading}</u>`;
+              }
+              return `<u>${stripped}</u>`;
+            });
+          } else if (quiz.targetReading) {
+            const r = quiz.targetReading;
+            const patterns = [
+              `\\*\\*${escapeRegExp(r)}\\*\\*`,
+              `__${escapeRegExp(r)}__`,
+              `「${escapeRegExp(r)}」`,
+              `［${escapeRegExp(r)}］`,
+              `（${escapeRegExp(r)}）`,
+            ];
+            let replaced = false;
+            for (const pat of patterns) {
+              const re = new RegExp(pat);
+              if (re.test(quiz.prompt_ruby)) {
+                quiz.prompt_ruby = quiz.prompt_ruby.replace(re, `<u>${r}</u>`);
+                replaced = true;
+                break;
+              }
+            }
+            if (!replaced && quiz.prompt_ruby.includes(r)) {
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(r, `<u>${r}</u>`);
+              replaced = true;
+            }
+            if (!replaced && ref) {
+              if (ref.ruby && quiz.prompt_ruby.includes(ref.ruby)) {
+                quiz.prompt_ruby = quiz.prompt_ruby.replace(ref.ruby, `<u>${r}</u>`);
+              } else if (quiz.prompt_ruby.includes(ref.kanji)) {
+                quiz.prompt_ruby = quiz.prompt_ruby.replace(ref.kanji, `<u>${r}</u>`);
+              }
+            }
+          }
+          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+        } else {
+          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          if (Array.isArray(quiz.choices)) {
+            quiz.choices = quiz.choices.map((c) =>
+              typeof c === 'string' ? annotateOutsideUnderline(c, rubyEntries) : c
+            );
+          }
+        }
+      }
+    });
+  }
+
+  return copy;
+}
+
+const WEEKLY_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  required: ['week_id', 'date', 'title', 'source_days', 'quizzes'],
+  properties: {
+    week_id: { type: 'STRING' },
+    date: { type: 'STRING' },
+    title: { type: 'STRING' },
+    source_days: { type: 'ARRAY', items: { type: 'INTEGER' } },
+    quizzes: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        required: [
+          'id',
+          'type',
+          'target_word_id',
+          'targetWord',
+          'targetReading',
+          'targetMeaning',
+          'instruction_ko',
+          'prompt_ruby',
+          'choices',
+          'answer_index',
+          'translation_ko',
+          'explanation_ko',
+          'choice_details_ko',
+        ],
+        properties: {
+          id: { type: 'INTEGER' },
+          type: { type: 'STRING', enum: REQUIRED_QUIZ_TYPES },
+          target_word_id: { type: 'STRING' },
+          targetWord: { type: 'STRING' },
+          targetReading: { type: 'STRING' },
+          targetMeaning: { type: 'STRING' },
+          instruction_ko: { type: 'STRING' },
+          prompt_ruby: { type: 'STRING' },
+          choices: { type: 'ARRAY', items: { type: 'STRING' } },
+          answer_index: { type: 'INTEGER' },
+          translation_ko: { type: 'STRING' },
+          explanation_ko: { type: 'STRING' },
+          choice_details_ko: { type: 'ARRAY', items: { type: 'STRING' } },
+        },
+      },
+    },
+  },
+};
 
 function findBareKanji(text) {
   const stripped = String(text ?? '').replace(RUBY_TOKEN_RE, '');
@@ -318,13 +501,15 @@ ${wordListText}
 
 [필수 규칙]
 1. 출력은 순수 JSON 객체 1개만 반환 (코드펜스 금지).
-2. 출제 문항 수는 정확히 ${quizCount}문항이며, 아래 5대 유형을 각 ${perType}문항씩 고르게 출제합니다:
+2. 출제 문항 수는 정확히 ${quizCount}문항이며, 아래 5대 유형을 각 ${perType}문항씩 고르게 출제합니다 (예시 마크업을 정확히 따르세요):
    - \`kanji_reading\`: \`<u>한자</u>\` 밑줄 안에는 후리가나([읽기]) 금지, \`choices\`는 순수 히라가나 4개
-   - \`kanji_writing\`: \`<u>히라가나</u>\` 밑줄, \`choices\`는 한자 표기 4개(후리가나 금지)
-   - \`context_usage\`: \`（　　）\` 빈칸 문맥 규정, 모든 한자 후리가나 포함
-   - \`synonym\`: \`<u>...</u>\` 유의어, 모든 한자 후리가나 포함
-   - \`grammar_usage\`: 제시어 올바른 용법 예문 고르기, 모든 한자 후리가나 포함
-3. **기존 일일 퀴즈와 겹치지 않는 새로운 실전 예문**을 작성하세요.
+     예) \`prompt_ruby\`: \`"駅[えき]の<u>改札</u>を通[とお]りました。"\`
+   - \`kanji_writing\`: 반드시 \`<u>순수히라가나</u>\` 밑줄, \`choices\`는 한자 표기 4개(후리가나 금지)
+     예) \`prompt_ruby\`: \`"電[でん]車[しゃ]の<u>ちえん</u>が続[つづ]いています。"\`
+   - \`context_usage\`: \`（　　）\` 빈칸 문맥 규정, 모든 한자(기본 동사·명사 포함) 후리가나 필수
+   - \`synonym\`: \`<u>...</u>\` 유의어, 모든 한자 후리가나 필수
+   - \`grammar_usage\`: 제시어 올바른 용법 예문 고르기, 모든 한자 후리가나 필수
+3. **기존 일일 퀴즈와 겹치지 않는 새로운 실전 예문**을 작성하세요. \`prompt_ruby\`와 \`choices\`에는 한글을 절대 넣지 마세요.
 4. **한국어 발음 표기 절대 금지**: 일본어 발음을 한글(예: 아리가또, 발음: 카이삿츠)로 적지 마세요.
 5. \`target_word_id\`는 위 목록의 \`id\` 중 하나를 정확히 사용하고, \`targetWord\`, \`targetReading\`, \`targetMeaning\`도 일치시키세요.
 6. 모든 문항에 \`translation_ko\`(지문 전체 한국어 번역), \`explanation_ko\`(정답·오답 상세 해설), \`choice_details_ko\`(4개 보기별 상세 해설)를 포함하세요.
@@ -370,7 +555,8 @@ async function callGemini({ apiKey, model, prompt }) {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
         responseMimeType: 'application/json',
-        temperature: 0.7,
+        responseSchema: WEEKLY_RESPONSE_SCHEMA,
+        temperature: 0.5,
       },
     }),
   });
@@ -439,6 +625,7 @@ async function loadRecentWordPool(indexData) {
         day: dayData.day,
         id: w.id,
         kanji: w.kanji,
+        ruby: w.ruby,
         reading: w.reading,
         meaning_ko: w.meaning_ko,
       });
@@ -502,7 +689,7 @@ async function main() {
     !rawModel || rawModel === 'gemini-2.5-flash'
       ? 'gemini-3.5-flash-lite'
       : rawModel;
-  const maxRetries = Math.max(1, Number.parseInt(process.env.MAX_RETRIES ?? '3', 10) || 3);
+  const maxRetries = Math.max(1, Number.parseInt(process.env.MAX_RETRIES ?? '5', 10) || 5);
 
   const weeklyIndex = await readJsonFile(WEEKLY_INDEX_PATH, {
     latestWeekId: '',
@@ -566,7 +753,9 @@ async function main() {
       continue;
     }
 
-    const errors = validateWeeklyData(candidate, {
+    const normalized = normalizeWeeklyData(candidate, { wordPool });
+
+    const errors = validateWeeklyData(normalized, {
       expectedWeekId: weekId,
       expectedDate: targetDate,
       validWordIds,
@@ -574,7 +763,7 @@ async function main() {
     });
 
     if (errors.length === 0) {
-      validData = candidate;
+      validData = normalized;
       console.log(`  Validation PASSED on attempt ${attempt}!`);
       break;
     }

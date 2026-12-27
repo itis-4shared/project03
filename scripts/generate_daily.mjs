@@ -23,6 +23,415 @@ const KOREAN_READ_AS_RE = /['"‘“][가-힣\s·-]+['"’”]\s*(?:로|으로)\
 const STANDALONE_KANA_HANGUL_PAREN_RE =
   /(?:^|[\s,.;:!?'"“”‘’()（）\-—/])([\u3041-\u3096\u30A1-\u30FAー]{2,})\s*[（(]\s*([가-힣][가-힣\s·-]*)\s*[)）]/g;
 
+const HANGUL_CHOSEONG = [
+  'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ',
+  'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+];
+
+const KANA_SMALL_ATTACH = new Set(['ゃ', 'ゅ', 'ょ', 'ゎ', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ']);
+const KANA_O_ROW = new Set(['お', 'こ', 'ご', 'そ', 'ぞ', 'と', 'ど', 'の', 'ほ', 'ぼ', 'ぽ', 'も', 'よ', 'ろ', 'ょ']);
+const KANA_E_ROW = new Set(['え', 'け', 'げ', 'せ', 'ぜ', 'て', 'で', 'ね', 'へ', 'べ', 'ぺ', 'め', 'れ', 'ぇ']);
+const PHONETIC_HINT_SYLLABLE_RE = /[츠쯔쿠루토또테데네세케게베페샤슈쇼챠츄쵸쟈쥬죠]/;
+const KOREAN_PREDICATE_SUFFIX_RE = /(?:하다|되다|이다|없다|있다|나다|시키다|받다|주다)$/;
+
+function katakanaToHiragana(str) {
+  return str.replace(/[\u30A1-\u30F6]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0x60)
+  );
+}
+
+function getKanaChoseongSet(ch) {
+  if ('あいうえおやゆよわを'.includes(ch)) return ['ㅇ'];
+  if ('かきくけこがぎぐげご'.includes(ch)) return ['ㄱ', 'ㅋ', 'ㄲ'];
+  if ('さしすせそざじずぜぞ'.includes(ch)) return ['ㅅ', 'ㅆ', 'ㅈ', 'ㅉ'];
+  if ('たちつてとだぢづでど'.includes(ch)) return ['ㅌ', 'ㄷ', 'ㄸ', 'ㅈ', 'ㅊ', 'ㅉ', 'ㅅ', 'ㅆ'];
+  if ('なにぬねのん'.includes(ch)) return ['ㄴ'];
+  if ('はひふへほばびぶべぼぱぴぷぺぽ'.includes(ch)) return ['ㅎ', 'ㅂ', 'ㅍ', 'ㅃ'];
+  if ('まみむめも'.includes(ch)) return ['ㅁ'];
+  if ('らりるれろ'.includes(ch)) return ['ㄹ', 'ㄴ'];
+  return [];
+}
+
+function collapseKanaToGroups(rawKana, dropOptionalLongVowel) {
+  const hira = katakanaToHiragana(rawKana);
+  const groups = [];
+  for (let i = 0; i < hira.length; i++) {
+    const ch = hira[i];
+    const prev = i > 0 ? hira[i - 1] : '';
+    if (KANA_SMALL_ATTACH.has(ch) && groups.length > 0) continue;
+    if ((ch === 'っ' || ch === 'ん') && groups.length > 0) continue;
+    if (ch === 'ー' && groups.length > 0) continue;
+    if (
+      dropOptionalLongVowel &&
+      groups.length > 0 &&
+      ((ch === 'う' && KANA_O_ROW.has(prev)) || (ch === 'い' && KANA_E_ROW.has(prev)))
+    ) {
+      continue;
+    }
+    groups.push(getKanaChoseongSet(ch));
+  }
+  return groups;
+}
+
+/**
+ * Returns true only when parenthesized Hangul after kana looks like a phonetic
+ * transcription of that kana (e.g., "かいさつ(카이삿츠)"), NOT a Korean meaning
+ * (e.g., "しんちょく(진척)", "しめきり(마감)").
+ */
+export function isLikelyKanaPhoneticHangul(kana, hangul) {
+  const cleanHangul = String(hangul ?? '').trim();
+  if (!cleanHangul) return false;
+  if (/[\s,/·]/.test(cleanHangul)) return false;
+  if (KOREAN_PREDICATE_SUFFIX_RE.test(cleanHangul)) return false;
+
+  const syllables = cleanHangul.match(/[가-힣]/g) ?? [];
+  if (syllables.length < 2) return false;
+
+  const hChoseongs = syllables.map(
+    (s) => HANGUL_CHOSEONG[Math.floor((s.charCodeAt(0) - 0xac00) / 588)]
+  );
+
+  const variants = [
+    collapseKanaToGroups(kana, true),
+    collapseKanaToGroups(kana, false),
+  ];
+
+  for (const groups of variants) {
+    if (syllables.length === 2) {
+      if (groups.length !== 2 && groups.length !== 3) continue;
+      if (groups.length >= 2 && groups[0].includes(hChoseongs[0]) && groups[1].includes(hChoseongs[1])) {
+        if (PHONETIC_HINT_SYLLABLE_RE.test(cleanHangul)) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    // 3+ Hangul syllables
+    if (Math.abs(syllables.length - groups.length) > 1) continue;
+    const minLen = Math.min(syllables.length, groups.length);
+    let matches = 0;
+    for (let i = 0; i < minLen; i++) {
+      if (groups[i].includes(hChoseongs[i])) matches += 1;
+    }
+    const required = Math.ceil(minLen * 0.75);
+    if (matches >= required) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Deterministically wraps bare occurrences of known vocabulary kanji with their
+ * ruby annotations while leaving already-annotated `漢[かん]字[じ]` spans untouched.
+ */
+export function annotateKnownWords(text, rubyEntries) {
+  if (typeof text !== 'string' || !text || !rubyEntries?.length) return text;
+
+  const sorted = [...rubyEntries]
+    .filter(([k, r]) => typeof k === 'string' && k.length >= 1 && typeof r === 'string' && r.includes('['))
+    .sort((a, b) => b[0].length - a[0].length);
+  if (!sorted.length) return text;
+
+  // Split into alternating plain/annotated segments, processing only plain segments
+  let segments = [];
+  let lastIndex = 0;
+  RUBY_TOKEN_RE.lastIndex = 0;
+  let match = RUBY_TOKEN_RE.exec(text);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ annotated: false, value: text.slice(lastIndex, match.index) });
+    }
+    segments.push({ annotated: true, value: match[0] });
+    lastIndex = match.index + match[0].length;
+    match = RUBY_TOKEN_RE.exec(text);
+  }
+  if (lastIndex < text.length) {
+    segments.push({ annotated: false, value: text.slice(lastIndex) });
+  }
+
+  for (const [kanji, ruby] of sorted) {
+    const re = new RegExp(escapeRegExp(kanji), 'g');
+    const nextSegments = [];
+    for (const seg of segments) {
+      if (seg.annotated) {
+        nextSegments.push(seg);
+        continue;
+      }
+      let cursor = 0;
+      re.lastIndex = 0;
+      let m = re.exec(seg.value);
+      while (m !== null) {
+        if (m.index > cursor) {
+          nextSegments.push({ annotated: false, value: seg.value.slice(cursor, m.index) });
+        }
+        nextSegments.push({ annotated: true, value: ruby });
+        cursor = m.index + m[0].length;
+        m = re.exec(seg.value);
+      }
+      if (cursor < seg.value.length) {
+        nextSegments.push({ annotated: false, value: seg.value.slice(cursor) });
+      }
+    }
+    segments = nextSegments;
+  }
+
+  return segments.map((s) => s.value).join('');
+}
+
+function annotateOutsideUnderline(text, rubyEntries) {
+  if (typeof text !== 'string' || !text) return text;
+  const parts = text.split(/(<u>[\s\S]*?<\/u>)/g);
+  return parts
+    .map((part) => (part.startsWith('<u>') ? part : annotateKnownWords(part, rubyEntries)))
+    .join('');
+}
+
+function stripBracketsInsideUnderline(text) {
+  return text.replace(/<u>([\s\S]*?)<\/u>/g, (_, inner) => {
+    const stripped = inner.replace(RUBY_TOKEN_RE, '$1').replace(/\[[^\[\]\n]*\]/g, '');
+    return `<u>${stripped}</u>`;
+  });
+}
+
+/**
+ * Deterministically normalizes minor Gemini formatting drift before strict validation.
+ */
+export function normalizeDayData(data, { studiedWordsSet = new Set(), nextDay = null } = {}) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  const copy = JSON.parse(JSON.stringify(data));
+  const padded = nextDay ? String(nextDay).padStart(3, '0') : null;
+
+  // 1. Normalize words & okurigana sync
+  const origKanjiAliases = [];
+  if (Array.isArray(copy.words)) {
+    copy.words.forEach((word, idx) => {
+      if (!word || typeof word !== 'object') return;
+      if (typeof word.id === 'string') word.id = word.id.trim();
+      else if (padded) word.id = `day${padded}-w${String(idx + 1).padStart(2, '0')}`;
+      if (typeof word.kanji === 'string') word.kanji = word.kanji.trim();
+      if (typeof word.ruby === 'string') word.ruby = word.ruby.trim();
+      if (typeof word.reading === 'string') word.reading = word.reading.trim();
+      if (typeof word.meaning_ko === 'string') word.meaning_ko = word.meaning_ko.trim();
+
+      if (typeof word.ruby === 'string' && word.ruby && typeof word.kanji === 'string') {
+        const stripped = stripRubyAndTags(word.ruby);
+        if (
+          stripped &&
+          stripped !== word.kanji &&
+          !HANGUL_ANY_RE.test(stripped) &&
+          !studiedWordsSet.has(stripped)
+        ) {
+          origKanjiAliases.push([word.kanji, word.ruby]);
+          word.kanji = stripped;
+        }
+      }
+    });
+  }
+
+  const rubyEntries = [
+    ...(Array.isArray(copy.words) ? copy.words : [])
+      .filter((w) => w && typeof w.kanji === 'string' && typeof w.ruby === 'string' && w.ruby.includes('['))
+      .map((w) => [w.kanji, w.ruby]),
+    ...origKanjiAliases,
+  ];
+
+  // Also annotate known words inside each word's example sentence
+  if (Array.isArray(copy.words)) {
+    copy.words.forEach((word) => {
+      if (word?.example?.jp_ruby && typeof word.example.jp_ruby === 'string') {
+        word.example.jp_ruby = annotateKnownWords(word.example.jp_ruby, rubyEntries);
+      }
+    });
+  }
+
+  // 2. Build lookups for quiz normalization
+  const wordById = new Map();
+  const wordByKanji = new Map();
+  const wordByReading = new Map();
+  for (const w of Array.isArray(copy.words) ? copy.words : []) {
+    if (!w || typeof w !== 'object') continue;
+    if (w.id) wordById.set(w.id, w);
+    if (w.kanji) wordByKanji.set(w.kanji, w);
+    if (w.reading) wordByReading.set(w.reading, w);
+  }
+
+  if (Array.isArray(copy.quizzes)) {
+    copy.quizzes.forEach((quiz) => {
+      if (!quiz || typeof quiz !== 'object') return;
+      if (typeof quiz.targetWord === 'string') quiz.targetWord = quiz.targetWord.trim();
+      if (typeof quiz.targetReading === 'string') quiz.targetReading = quiz.targetReading.trim();
+
+      let refWord = wordById.get(quiz.word_id);
+      if (!refWord && quiz.targetWord) {
+        refWord = wordByKanji.get(stripRubyAndTags(quiz.targetWord));
+      }
+      if (!refWord && quiz.targetReading) {
+        refWord = wordByReading.get(quiz.targetReading);
+      }
+
+      if (refWord) {
+        quiz.word_id = refWord.id;
+        quiz.targetWord = refWord.kanji;
+        quiz.targetReading = refWord.reading;
+        quiz.targetMeaning = refWord.meaning_ko;
+      }
+
+      if (Array.isArray(quiz.choices)) {
+        quiz.choices = quiz.choices.map((c) => (typeof c === 'string' ? c.trim() : c));
+      }
+
+      if (typeof quiz.prompt_ruby === 'string') {
+        if (quiz.type === 'kanji_reading') {
+          if (/<u>[\s\S]*?<\/u>/.test(quiz.prompt_ruby)) {
+            quiz.prompt_ruby = stripBracketsInsideUnderline(quiz.prompt_ruby);
+          } else if (refWord) {
+            if (quiz.prompt_ruby.includes(refWord.ruby)) {
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(refWord.ruby, `<u>${refWord.kanji}</u>`);
+            } else if (quiz.prompt_ruby.includes(refWord.kanji)) {
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(refWord.kanji, `<u>${refWord.kanji}</u>`);
+            }
+          }
+          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+        } else if (quiz.type === 'kanji_writing') {
+          if (Array.isArray(quiz.choices)) {
+            quiz.choices = quiz.choices.map((c) =>
+              typeof c === 'string' ? stripRubyAndTags(c).trim() : c
+            );
+          }
+          if (/<u>[\s\S]*?<\/u>/.test(quiz.prompt_ruby)) {
+            quiz.prompt_ruby = quiz.prompt_ruby.replace(/<u>([\s\S]*?)<\/u>/, (_, inner) => {
+              const stripped = stripRubyAndTags(inner).trim();
+              if (
+                refWord &&
+                (stripped === refWord.kanji || /[\u4E00-\u9FFF]/.test(stripped))
+              ) {
+                return `<u>${refWord.reading}</u>`;
+              }
+              return `<u>${stripped}</u>`;
+            });
+          } else if (quiz.targetReading) {
+            const r = quiz.targetReading;
+            const patterns = [
+              `\\*\\*${escapeRegExp(r)}\\*\\*`,
+              `__${escapeRegExp(r)}__`,
+              `「${escapeRegExp(r)}」`,
+              `［${escapeRegExp(r)}］`,
+              `（${escapeRegExp(r)}）`,
+            ];
+            let replaced = false;
+            for (const pat of patterns) {
+              const re = new RegExp(pat);
+              if (re.test(quiz.prompt_ruby)) {
+                quiz.prompt_ruby = quiz.prompt_ruby.replace(re, `<u>${r}</u>`);
+                replaced = true;
+                break;
+              }
+            }
+            if (!replaced && quiz.prompt_ruby.includes(r)) {
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(r, `<u>${r}</u>`);
+              replaced = true;
+            }
+            if (!replaced && refWord) {
+              if (quiz.prompt_ruby.includes(refWord.ruby)) {
+                quiz.prompt_ruby = quiz.prompt_ruby.replace(refWord.ruby, `<u>${r}</u>`);
+              } else if (quiz.prompt_ruby.includes(refWord.kanji)) {
+                quiz.prompt_ruby = quiz.prompt_ruby.replace(refWord.kanji, `<u>${r}</u>`);
+              }
+            }
+          }
+          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+        } else {
+          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          if (Array.isArray(quiz.choices)) {
+            quiz.choices = quiz.choices.map((c) =>
+              typeof c === 'string' ? annotateOutsideUnderline(c, rubyEntries) : c
+            );
+          }
+        }
+      }
+    });
+  }
+
+  return copy;
+}
+
+const DAILY_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  required: ['day', 'date', 'title', 'theme', 'words', 'quizzes'],
+  properties: {
+    day: { type: 'INTEGER' },
+    date: { type: 'STRING' },
+    title: { type: 'STRING' },
+    theme: { type: 'STRING' },
+    words: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        required: ['id', 'kanji', 'ruby', 'reading', 'meaning_ko', 'shinjitai_note', 'example'],
+        properties: {
+          id: { type: 'STRING' },
+          kanji: { type: 'STRING' },
+          ruby: { type: 'STRING' },
+          reading: { type: 'STRING' },
+          meaning_ko: { type: 'STRING' },
+          shinjitai_note: { type: 'STRING' },
+          example: {
+            type: 'OBJECT',
+            required: ['jp_ruby', 'ko'],
+            properties: {
+              jp_ruby: { type: 'STRING' },
+              ko: { type: 'STRING' },
+            },
+          },
+        },
+      },
+    },
+    quizzes: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        required: [
+          'id',
+          'type',
+          'word_id',
+          'targetWord',
+          'targetReading',
+          'targetMeaning',
+          'instruction_ko',
+          'prompt_ruby',
+          'translation_ko',
+          'choices',
+          'answer_index',
+          'explanation_ko',
+          'choice_details_ko',
+        ],
+        properties: {
+          id: { type: 'INTEGER' },
+          type: { type: 'STRING', enum: REQUIRED_QUIZ_TYPES },
+          word_id: { type: 'STRING' },
+          targetWord: { type: 'STRING' },
+          targetReading: { type: 'STRING' },
+          targetMeaning: { type: 'STRING' },
+          instruction_ko: { type: 'STRING' },
+          prompt_ruby: { type: 'STRING' },
+          translation_ko: { type: 'STRING' },
+          choices: { type: 'ARRAY', items: { type: 'STRING' } },
+          answer_index: { type: 'INTEGER' },
+          explanation_ko: { type: 'STRING' },
+          choice_details_ko: { type: 'ARRAY', items: { type: 'STRING' } },
+        },
+      },
+    },
+  },
+};
+
 export function getKstDateString(date = new Date()) {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Seoul',
@@ -77,13 +486,16 @@ export function detectKoreanPronunciation(value, fieldPath = 'root') {
     );
   }
 
-  // 4. Standalone kana followed by parenthesized Hangul (e.g., "かいさつ(카이삿츠)")
+  // 4. Standalone kana followed by parenthesized Hangul phonetic approximation
+  // (allows legitimate Korean meanings such as "しんちょく(진척)", "しめきり(마감)")
   STANDALONE_KANA_HANGUL_PAREN_RE.lastIndex = 0;
   let kanaMatch = STANDALONE_KANA_HANGUL_PAREN_RE.exec(value);
   while (kanaMatch !== null) {
-    errors.push(
-      `${fieldPath}: 가나 뒤 괄호 한글 발음 표기 의심("${kanaMatch[1]}(${kanaMatch[2]})").`
-    );
+    if (isLikelyKanaPhoneticHangul(kanaMatch[1], kanaMatch[2])) {
+      errors.push(
+        `${fieldPath}: 가나 뒤 괄호 한글 발음 표기 의심("${kanaMatch[1]}(${kanaMatch[2]})").`
+      );
+    }
     kanaMatch = STANDALONE_KANA_HANGUL_PAREN_RE.exec(value);
   }
 
@@ -362,7 +774,7 @@ export function validateDayData(
           const barePrompt = findBareKanji(quiz.prompt_ruby);
           if (barePrompt.length > 0) {
             errors.push(
-              `${prefix}.prompt_ruby에 후리가나가 누락된 한자가 있습니다: ${barePrompt.join('')}`
+              `${prefix}.prompt_ruby("${quiz.prompt_ruby}")에 후리가나가 누락된 한자가 있습니다: ${barePrompt.join('')}`
             );
           }
         }
@@ -401,7 +813,7 @@ export function validateDayData(
             const bareChoice = findBareKanji(choice);
             if (bareChoice.length > 0) {
               errors.push(
-                `${prefix}.choices[${cIdx}]에 후리가나가 누락된 한자가 있습니다: ${bareChoice.join('')}`
+                `${prefix}.choices[${cIdx}]("${choice}")에 후리가나가 누락된 한자가 있습니다: ${bareChoice.join('')}`
               );
             }
           }
@@ -464,15 +876,23 @@ ${studiedWords.join(', ')}
 3. **한글 발음 표기 절대 금지**: 일본어 발음을 한글(예: 아리가또, 타베루, 발음: 카이삿츠)로 절대 적지 마세요. 읽기는 반드시 히라가나 또는 후리가나로만 표기하세요.
 4. **후리가나 표기 규칙**:
    - 모든 한자에는 \`漢[かん]字[じ]\` 형태(한자 바로 뒤 대괄호 히라가나)로 후리가나를 붙입니다. 숙자훈은 \`大人[おとな]\`, \`明日[あした]\`처럼 묶어서 표기합니다.
-   - 예외 1: \`kanji_reading\` 문항의 \`prompt_ruby\` 안 \`<u>...</u>\` 대상 한자에는 절대 \`[읽기]\`를 넣지 마세요 (정답이 노출됨). 밑줄 바깥의 다른 한자에는 후리가나를 붙입니다.
+   - 기본 동사·명사(\`話[はな]す\`, \`聞[き]く\`, \`行[い]く\`, \`見[み]る\`, \`今[いま]\`, \`何[なに]\`, \`決[き]める\`, \`考[かんが]える\`, \`調[しら]べる\`)에도 빠짐없이 \`[후리가나]\`를 붙입니다.
+   - \`kanji\`와 \`ruby\`의 오쿠리가나는 반드시 정확히 일치시킵니다. (예: \`kanji: "締切"\`이면 \`ruby: "締[しめ]切[きり]"\`, \`kanji: "締切り"\`이면 \`ruby: "締[しめ]切[き]り"\`)
+   - 예외 1: \`kanji_reading\` 문항의 \`prompt_ruby\` 안 \`<u>...</u>\` 대상 한자에는 절대 \`[읽기]\`를 넣지 마세요 (정답 노출 방지). 밑줄 바깥의 다른 한자에는 모두 후리가나를 붙입니다.
    - 예외 2: \`kanji_writing\` 문항의 \`choices\`(4개 한자 보기)에는 후리가나를 넣지 마세요.
+   - \`example.jp_ruby\`와 \`prompt_ruby\`에는 한글을 절대 넣지 마세요.
 5. **신자체·어원 포인트**: 각 단어의 \`shinjitai_note\`에는 신자체/구자체 비교 또는 부수·어원 포인트를 한국어로 명확히 적습니다(한글 발음 표기 금지).
-6. **퀴즈 10문항 구성**: 아래 5가지 유형을 각각 정확히 2문항씩(총 10문항), 오늘의 10개 단어를 중복 없이 1문항씩 출제합니다.
-   - \`kanji_reading\` (2문항): 밑줄 한자 읽기, \`choices\`는 순수 히라가나 4개
-   - \`kanji_writing\` (2문항): 밑줄 히라가나 한자 표기, \`choices\`는 한자 표기 4개(후리가나 없음)
-   - \`context_usage\` (2문항): \`（　　）\` 빈칸 문맥 규정, 모든 한자 후리가나 포함
-   - \`synonym\` (2문항): \`<u>...</u>\` 유의어/바꿔쓰기, 모든 한자 후리가나 포함
-   - \`grammar_usage\` (2문항): 제시어가 바르게 쓰인 예문 고르기, 모든 한자 후리가나 포함
+6. **퀴즈 10문항 구성 (아래 예시 마크업을 정확히 따르세요)**:
+   - \`kanji_reading\` (2문항): 밑줄 한자에 후리가나 없음, \`choices\`는 순수 히라가나 4개
+     예) \`prompt_ruby\`: \`"駅[えき]の<u>改札</u>を通[とお]りました。"\`, \`choices\`: \`["かいさつ", "かいさっ", "がくさつ", "かいしゅ"]\`
+   - \`kanji_writing\` (2문항): 반드시 \`<u>순수히라가나</u>\` 태그 사용, \`choices\`는 후리가나 없는 한자 4개
+     예) \`prompt_ruby\`: \`"電[でん]車[しゃ]の<u>ちえん</u>が続[つづ]いています。"\`, \`choices\`: \`["遅延", "地延", "遅縁", "知延"]\`
+   - \`context_usage\` (2문항): \`（　　）\` 빈칸 문맥 규정, 모든 한자에 후리가나 필수
+     예) \`prompt_ruby\`: \`"先[さき]に（　　）を済[す]ませました。"\`, \`choices\`: \`["調[ちょう]整[せい]", "提[てい]案[あん]", "実[じっ]行[こう]", "誤[ご]解[かい]"]\`
+   - \`synonym\` (2문항): \`<u>...</u>\` 유의어/바꿔쓰기, 모든 한자에 후리가나 필수
+     예) \`prompt_ruby\`: \`"<u>開[かい]始[し]</u>します。"\`, \`choices\`: \`["始[はじ]める", "終[お]わる", "止[と]める", "変[か]える"]\`
+   - \`grammar_usage\` (2문항): 제시어가 바르게 쓰인 예문 고르기, 모든 한자에 후리가나 필수
+     예) \`prompt_ruby\`: \`"【 <u>提[てい]案[あん]</u> 】"\`, \`choices\`: 각 예문 안 모든 한자에 후리가나 필수
 
 [JSON 스키마]
 {
@@ -529,7 +949,8 @@ async function callGemini({ apiKey, model, prompt }) {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
         responseMimeType: 'application/json',
-        temperature: 0.7,
+        responseSchema: DAILY_RESPONSE_SCHEMA,
+        temperature: 0.5,
       },
     }),
   });
@@ -620,7 +1041,7 @@ async function main() {
     !rawModel || rawModel === 'gemini-2.5-flash'
       ? 'gemini-3.5-flash-lite'
       : rawModel;
-  const maxRetries = Math.max(1, Number.parseInt(process.env.MAX_RETRIES ?? '3', 10) || 3);
+  const maxRetries = Math.max(1, Number.parseInt(process.env.MAX_RETRIES ?? '5', 10) || 5);
 
   const existingForDate = indexData.days.find((d) => d.date === targetDate);
   if (existingForDate && !args.force) {
@@ -677,14 +1098,19 @@ async function main() {
       continue;
     }
 
-    const errors = validateDayData(candidate, {
+    const normalized = normalizeDayData(candidate, {
+      studiedWordsSet: new Set(studiedWords),
+      nextDay,
+    });
+
+    const errors = validateDayData(normalized, {
       expectedDay: nextDay,
       expectedDate: targetDate,
       studiedWords,
     });
 
     if (errors.length === 0) {
-      validData = candidate;
+      validData = normalized;
       console.log(`  Validation PASSED on attempt ${attempt}!`);
       break;
     }
