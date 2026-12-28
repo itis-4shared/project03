@@ -34,6 +34,17 @@ export interface WordExample {
   ko: string;
 }
 
+export type KanjiFormation = '상형자' | '지사자' | '회의자' | '형성자' | (string & {});
+
+export interface KanjiDetail {
+  char: string;
+  hun_eum: string;
+  radical: string;
+  formation: KanjiFormation;
+  breakdown: string;
+  shinjitai?: string;
+}
+
 export interface WordItem {
   id: string;
   kanji: string;
@@ -41,6 +52,7 @@ export interface WordItem {
   reading: string;
   meaning_ko: string;
   shinjitai_note: string;
+  kanji_details?: KanjiDetail[];
   example: WordExample;
 }
 

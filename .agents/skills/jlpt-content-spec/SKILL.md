@@ -8,7 +8,14 @@ description: JLPT N3 일일 10단어 데이터, 5유형 퀴즈 JSON 스키마, G
 - `date`: string (`YYYY-MM-DD`)
 - `words`: exactly 10 items
   - `id`, `kanji`, `reading` (hiragana only), `meaning_ko`
-  - `shinjitai_note`: string (신자체 특징·부수·어원 설명, 한국어 발음 표기 금지)
+  - `shinjitai_note`: string (신자체 특징·부수·어원 요약, 한국어 발음 표기 금지)
+  - `kanji_details`: array (단어 내 각 고유 한자별 구성 원리 분석)
+    - `char`: 단일 한자 1글자 (예: `"提"`)
+    - `hun_eum`: 한국 한자 훈음 (예: `"끌 제"`)
+    - `radical`: 부수와 뜻 (예: `"扌 (손 수)"`)
+    - `formation`: 육서 원리 (`"상형자"` / `"지사자"` / `"회의자"` / `"형성자"`)
+    - `breakdown`: 뜻 부분(의부)·소리 부분(성부) 또는 구성 요소 결합 원리 (일본어 한글 발음 표기 금지)
+    - `shinjitai`?: 신자체/구자체 비교 (예: `"신자체: 発 ← 구자체: 發"`, 없으면 생략 또는 `""`)
   - `example`: `{ jp_ruby: string, ko: string }` (`jp_ruby`는 `漢[かん]字[じ]` 형태 마크업 사용 후 `RubyText`에서 파싱)
 - `quizzes`: 5 types (`kanji_reading`, `kanji_writing`, `context_usage`, `synonym`, `grammar_usage`), each with:
   - `id`, `type`, `prompt_ruby`, `choices` (4 items), `answer_index`, `explanation_ko`

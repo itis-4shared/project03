@@ -93,7 +93,12 @@ export function buildNotebookLmMarkdown(
   lines.push('| 한자 | 요미가나 | 뜻 | 신자체·어원 포인트 |');
   lines.push('| --- | --- | --- | --- |');
   for (const w of dayData.words) {
-    const cleanNote = w.shinjitai_note.replace(/\|/g, '\\|');
+    const detailSummary = w.kanji_details?.length
+      ? ` (${w.kanji_details
+          .map((d) => `${d.char}: ${d.formation}·부수 ${d.radical}`)
+          .join(' / ')})`
+      : '';
+    const cleanNote = `${w.shinjitai_note}${detailSummary}`.replace(/\|/g, '\\|');
     lines.push(`| ${w.kanji} | ${w.reading} | ${w.meaning_ko} | ${cleanNote} |`);
   }
 

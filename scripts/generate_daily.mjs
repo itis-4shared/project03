@@ -441,6 +441,8 @@ export async function normalizeDayData(
   return copy;
 }
 
+const VALID_FORMATIONS = ['상형자', '지사자', '회의자', '형성자'];
+
 const DAILY_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   required: ['day', 'date', 'title', 'theme', 'words', 'quizzes'],
@@ -453,7 +455,16 @@ const DAILY_RESPONSE_SCHEMA = {
       type: 'ARRAY',
       items: {
         type: 'OBJECT',
-        required: ['id', 'kanji', 'ruby', 'reading', 'meaning_ko', 'shinjitai_note', 'example'],
+        required: [
+          'id',
+          'kanji',
+          'ruby',
+          'reading',
+          'meaning_ko',
+          'shinjitai_note',
+          'kanji_details',
+          'example',
+        ],
         properties: {
           id: { type: 'STRING' },
           kanji: { type: 'STRING' },
@@ -461,6 +472,21 @@ const DAILY_RESPONSE_SCHEMA = {
           reading: { type: 'STRING' },
           meaning_ko: { type: 'STRING' },
           shinjitai_note: { type: 'STRING' },
+          kanji_details: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              required: ['char', 'hun_eum', 'radical', 'formation', 'breakdown'],
+              properties: {
+                char: { type: 'STRING' },
+                hun_eum: { type: 'STRING' },
+                radical: { type: 'STRING' },
+                formation: { type: 'STRING', enum: VALID_FORMATIONS },
+                breakdown: { type: 'STRING' },
+                shinjitai: { type: 'STRING' },
+              },
+            },
+          },
           example: {
             type: 'OBJECT',
             required: ['jp_ruby', 'ko'],
@@ -591,6 +617,7 @@ export function validateDayData(
     expectedDate = null,
     studiedWords = [],
     allowSelfWords = new Set(),
+    requireKanjiDetails = false,
   } = {}
 ) {
   const errors = [];
@@ -702,6 +729,51 @@ export function validateDayData(
         errors.push(
           ...detectKoreanPronunciation(word.shinjitai_note, `${prefix}.shinjitai_note`)
         );
+      }
+
+      if (word.kanji_details !== undefined) {
+        if (!Array.isArray(word.kanji_details) || word.kanji_details.length === 0) {
+          errors.push(`${prefix}.kanji_details는 최소 1개 이상의 한자 분석 배열이어야 합니다.`);
+        } else {
+          word.kanji_details.forEach((detail, kIdx) => {
+            const kPrefix = `${prefix}.kanji_details[${kIdx}]`;
+            if (!detail || typeof detail !== 'object') {
+              errors.push(`${kPrefix}: 객체가 아닙니다.`);
+              return;
+            }
+            if (typeof detail.char !== 'string' || !detail.char.trim()) {
+              errors.push(`${kPrefix}.char가 비어 있습니다.`);
+            }
+            if (typeof detail.hun_eum !== 'string' || !detail.hun_eum.trim()) {
+              errors.push(`${kPrefix}.hun_eum이 비어 있습니다.`);
+            }
+            if (typeof detail.radical !== 'string' || !detail.radical.trim()) {
+              errors.push(`${kPrefix}.radical이 비어 있습니다.`);
+            }
+            if (
+              typeof detail.formation !== 'string' ||
+              !VALID_FORMATIONS.includes(detail.formation.trim())
+            ) {
+              errors.push(
+                `${kPrefix}.formation은 ${VALID_FORMATIONS.join('/')} 중 하나여야 합니다. (현재: ${String(detail.formation)})`
+              );
+            }
+            if (typeof detail.breakdown !== 'string' || !detail.breakdown.trim()) {
+              errors.push(`${kPrefix}.breakdown이 비어 있습니다.`);
+            } else {
+              errors.push(
+                ...detectKoreanPronunciation(detail.breakdown, `${kPrefix}.breakdown`)
+              );
+            }
+            if (typeof detail.shinjitai === 'string' && detail.shinjitai.trim()) {
+              errors.push(
+                ...detectKoreanPronunciation(detail.shinjitai, `${kPrefix}.shinjitai`)
+              );
+            }
+          });
+        }
+      } else if (requireKanjiDetails) {
+        errors.push(`${prefix}.kanji_details가 누락되었습니다.`);
       }
 
       if (!word.example || typeof word.example !== 'object') {
@@ -1023,7 +1095,15 @@ ${studiedWords.join(', ')}
    - 예외 1: \`kanji_reading\` 문항의 \`prompt_ruby\` 안 \`<u>...</u>\` 대상 한자에는 절대 \`[읽기]\`를 넣지 마세요 (정답 노출 방지). 밑줄 바깥의 다른 한자에는 모두 후리가나를 붙입니다.
    - 예외 2: \`kanji_writing\` 문항의 \`choices\`(4개 한자 보기)에는 후리가나를 넣지 마세요.
    - \`example.jp_ruby\`와 \`prompt_ruby\`에는 한글을 절대 넣지 마세요.
-5. **신자체·어원 포인트**: 각 단어의 \`shinjitai_note\`에는 신자체/구자체 비교 또는 부수·어원 포인트를 한국어로 명확히 적습니다(한글 발음 표기 금지).
+5. **신자체·어원 포인트 및 한자별 구성 원리 (\`kanji_details\`)**:
+   - \`shinjitai_note\`: 단어 전체의 결합 의미·신자체 요약을 한국어로 작성합니다(일본어 한글 발음 표기 금지).
+   - \`kanji_details\`: \`word.kanji\` 안의 **고유 한자 1글자마다** 아래 정보를 배열로 반드시 제공합니다:
+     - \`char\`: 단일 한자 1글자 (예: \`"提"\`)
+     - \`hun_eum\`: 한국 한자 훈음 (예: \`"끌 제"\`)
+     - \`radical\`: 부수와 뜻 (예: \`"扌 (재방변)"\`, \`"木 (나무 목)"\`)
+     - \`formation\`: 육서 원리 — 반드시 \`"상형자"\`, \`"지사자"\`, \`"회의자"\`, \`"형성자"\` 중 하나
+     - \`breakdown\`: 뜻 부분(의부)·소리 부분(성부) 또는 구성 요소 결합 원리 설명 (일본어 한글 발음 표기 절대 금지)
+     - \`shinjitai\`: 신자체/구자체 차이가 있는 경우만 \`"신자체: 発 ← 구자체: 發"\` 형태로 표기 (없으면 \`""\`)
 6. **퀴즈 10문항 구성 (4개 \`choices\`는 반드시 서로 다른 4개의 값이어야 하며 중복 보기 절대 금지, 일본어만 사용)**:
    - \`kanji_reading\` (2문항): 밑줄 한자에 후리가나 없음, \`choices\`는 **서로 다른 순수 히라가나** 4개(한글 절대 금지!)
      예) \`prompt_ruby\`: \`"駅[えき]の<u>改札</u>を通[とお]りました。"\`, \`choices\`: \`["かいさつ", "かいさっ", "がくさつ", "かいしゅ"]\`
@@ -1050,6 +1130,16 @@ ${studiedWords.join(', ')}
       "reading": "순수히라가나",
       "meaning_ko": "한국어 뜻",
       "shinjitai_note": "신자체/구자체 비교 또는 부수·어원 설명",
+      "kanji_details": [
+        {
+          "char": "提",
+          "hun_eum": "끌 제",
+          "radical": "扌 (재방변)",
+          "formation": "형성자",
+          "breakdown": "扌(손 수)가 뜻(의부), 是(옳을 시)가 소리(성부) 역할을 하며 '손으로 내놓다'를 뜻합니다.",
+          "shinjitai": ""
+        }
+      ],
       "example": {
         "jp_ruby": "자연스러운 실전 일본어 예문(모든 한자에 후리가나).",
         "ko": "한국어 해석"
@@ -1347,6 +1437,7 @@ async function main() {
       expectedDay: nextDay,
       expectedDate: targetDate,
       studiedWords,
+      requireKanjiDetails: true,
     });
 
     if (errors.length === 0) {

@@ -1,6 +1,21 @@
-import type { SrsStateMap, WordItem } from '../types/study';
+import type { KanjiFormation, SrsStateMap, WordItem } from '../types/study';
 import { RubyText } from './RubyText';
 import { SpeakButton } from './SpeakButton';
+
+function getFormationBadgeClass(formation: KanjiFormation): string {
+  switch (formation) {
+    case '형성자':
+      return 'border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]';
+    case '회의자':
+      return 'border-[#a7f3d0] bg-[#ecfdf5] text-[#047857]';
+    case '상형자':
+      return 'border-[#fde68a] bg-[#fffbeb] text-[#b45309]';
+    case '지사자':
+      return 'border-[#ddd6fe] bg-[#f5f3ff] text-[#6d28d9]';
+    default:
+      return 'border-[var(--border)] bg-[#f1f5f9] text-[#475569]';
+  }
+}
 
 interface WordStudyViewProps {
   words: WordItem[];
@@ -121,11 +136,51 @@ export function WordStudyView({
 
               <div className="mt-3 rounded-xl border border-[var(--border)] bg-[#f8fafc] p-3">
                 <p className="m-0 mb-1 text-[0.74rem] font-bold text-[var(--text-sub)]">
-                  신자체 · 어원 포인트
+                  신자체 · 한자 구성 원리
                 </p>
                 <p className="m-0 text-[0.84rem] leading-[1.65] text-[#334155] keep-all">
                   {word.shinjitai_note}
                 </p>
+
+                {word.kanji_details && word.kanji_details.length > 0 && (
+                  <div className="mt-2.5 flex flex-col gap-2">
+                    {word.kanji_details.map((detail, dIdx) => (
+                      <div
+                        key={`${word.id}-${detail.char}-${dIdx}`}
+                        className="rounded-xl border border-[var(--border)] bg-white p-2.5"
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--primary-light)] font-jp-serif text-[1.2rem] font-bold text-[var(--primary)]">
+                            {detail.char}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[0.84rem] font-bold leading-snug text-[var(--text-main)] keep-all">
+                              {detail.hun_eum}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              <span
+                                className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[0.7rem] font-bold leading-tight ${getFormationBadgeClass(detail.formation)}`}
+                              >
+                                {detail.formation}
+                              </span>
+                              <span className="inline-flex items-center rounded-md border border-[var(--border)] bg-[#f1f5f9] px-1.5 py-0.5 text-[0.7rem] font-medium leading-tight text-[#475569]">
+                                부수: {detail.radical}
+                              </span>
+                              {detail.shinjitai && detail.shinjitai.trim() && (
+                                <span className="inline-flex items-center rounded-md border border-[#fecdd3] bg-[#fff1f2] px-1.5 py-0.5 text-[0.7rem] font-bold leading-tight text-[#be123c]">
+                                  {detail.shinjitai}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <p className="mt-1.5 mb-0 text-[0.8rem] leading-[1.55] text-[#475569] keep-all">
+                          {detail.breakdown}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="mt-2.5 rounded-xl border border-[#dbeafe] bg-[#eff6ff]/70 p-3">
