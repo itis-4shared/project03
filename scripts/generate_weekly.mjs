@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { autoAnnotateJapanese } from './auto_furigana.mjs';
 import {
   annotateKnownWords,
+  callGeminiJson,
   detectKoreanPronunciation,
   getKstDateString,
 } from './generate_daily.mjs';
@@ -586,47 +587,13 @@ ${wordListText}
 }
 
 async function callGemini({ apiKey, model, prompt }) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent`;
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: WEEKLY_RESPONSE_SCHEMA,
-        temperature: 0.5,
-      },
-    }),
+  return callGeminiJson({
+    apiKey,
+    model,
+    prompt,
+    responseSchema: WEEKLY_RESPONSE_SCHEMA,
+    temperature: 0.5,
   });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Gemini API HTTP ${response.status}: ${errText.slice(0, 500)}`);
-  }
-
-  const payload = await response.json();
-  const rawText = payload?.candidates?.[0]?.content?.parts
-    ?.map((p) => p.text ?? '')
-    .join('')
-    .trim();
-
-  if (!rawText) {
-    throw new Error('Gemini API 응답에서 텍스트를 찾지 못했습니다.');
-  }
-
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  return JSON.parse(cleaned);
 }
 
 async function readJsonFile(filePath, fallback = null) {

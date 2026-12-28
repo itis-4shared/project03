@@ -1029,48 +1029,138 @@ ${studiedWords.join(', ')}
 }${feedbackBlock}`;
 }
 
+const RETRIABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DEFAULT_FALLBACK_MODELS = ['gemini-3.5-flash', 'gemini-2.5-flash-lite'];
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function buildModelChain(primaryModel) {
+  const extra = (process.env.GEMINI_FALLBACK_MODELS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const candidates = [primaryModel, ...(extra.length ? extra : DEFAULT_FALLBACK_MODELS)];
+  return Array.from(new Set(candidates.filter((m) => m && m !== 'gemini-2.5-flash')));
+}
+
+export async function callGeminiJson({
+  apiKey,
+  model,
+  prompt,
+  responseSchema,
+  temperature = 0.5,
+  fetchImpl = fetch,
+  backoffBaseMs = 4000,
+  retriesPerModel = 3,
+}) {
+  const models = buildModelChain(model);
+  let lastError = null;
+
+  for (const currentModel of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      currentModel
+    )}:generateContent`;
+
+    for (let tryIdx = 1; tryIdx <= retriesPerModel; tryIdx++) {
+      let response;
+      try {
+        response = await fetchImpl(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              ...(responseSchema ? { responseSchema } : {}),
+              temperature,
+            },
+          }),
+        });
+      } catch (netErr) {
+        lastError = netErr instanceof Error ? netErr : new Error(String(netErr));
+        if (tryIdx < retriesPerModel) {
+          const waitMs = backoffBaseMs * 2 ** (tryIdx - 1) + Math.floor(Math.random() * 600);
+          console.warn(
+            `  Network error on ${currentModel} (${lastError.message}) — waiting ${(
+              waitMs / 1000
+            ).toFixed(1)}s before retry (${tryIdx}/${retriesPerModel})...`
+          );
+          await sleep(waitMs);
+          continue;
+        }
+        break;
+      }
+
+      if (!response.ok) {
+        const errText = await response.text();
+        lastError = new Error(
+          `Gemini API HTTP ${response.status} (${currentModel}): ${errText.slice(0, 500)}`
+        );
+
+        if (response.status === 404) {
+          console.warn(`  Model ${currentModel} returned 404 — switching to fallback model.`);
+          break;
+        }
+
+        if (RETRIABLE_HTTP_STATUSES.has(response.status)) {
+          if (tryIdx < retriesPerModel) {
+            const waitMs = backoffBaseMs * 2 ** (tryIdx - 1) + Math.floor(Math.random() * 600);
+            console.warn(
+              `  HTTP ${response.status} on ${currentModel} — waiting ${(
+                waitMs / 1000
+              ).toFixed(1)}s before retry (${tryIdx}/${retriesPerModel})...`
+            );
+            await sleep(waitMs);
+            continue;
+          }
+          console.warn(
+            `  Model ${currentModel} remained unavailable (HTTP ${response.status}) — trying next fallback model.`
+          );
+          break;
+        }
+
+        // Non-retriable 4xx (e.g. invalid API key 401/403 or bad schema 400)
+        throw lastError;
+      }
+
+      const payload = await response.json();
+      const rawText = payload?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text ?? '')
+        .join('')
+        .trim();
+
+      if (!rawText) {
+        throw new Error(`Gemini API 응답에서 텍스트 콘텐츠를 찾지 못했습니다. (${currentModel})`);
+      }
+
+      const cleaned = rawText
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+      if (currentModel !== model) {
+        console.log(`  Succeeded using fallback model: ${currentModel}`);
+      }
+      return JSON.parse(cleaned);
+    }
+  }
+
+  throw lastError ?? new Error('모든 Gemini 모델 호출에 실패했습니다.');
+}
+
 async function callGemini({ apiKey, model, prompt }) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent`;
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: DAILY_RESPONSE_SCHEMA,
-        temperature: 0.5,
-      },
-    }),
+  return callGeminiJson({
+    apiKey,
+    model,
+    prompt,
+    responseSchema: DAILY_RESPONSE_SCHEMA,
+    temperature: 0.5,
   });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Gemini API HTTP ${response.status}: ${errText.slice(0, 500)}`);
-  }
-
-  const payload = await response.json();
-  const rawText = payload?.candidates?.[0]?.content?.parts
-    ?.map((p) => p.text ?? '')
-    .join('')
-    .trim();
-
-  if (!rawText) {
-    throw new Error('Gemini API 응답에서 텍스트 콘텐츠를 찾지 못했습니다.');
-  }
-
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  return JSON.parse(cleaned);
 }
 
 async function readJsonFile(filePath) {
