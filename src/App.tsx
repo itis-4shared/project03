@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { BottomNav } from './components/BottomNav';
 import { Header } from './components/Header';
+import { OpeningSplash } from './components/OpeningSplash';
 import { QuizView } from './components/QuizView';
 import { ReviewStatsView } from './components/ReviewStatsView';
 import { SrsReviewView } from './components/SrsReviewView';
@@ -40,6 +41,7 @@ import {
 } from './utils/storage';
 
 export default function App() {
+  const [showSplash, setShowSplash] = useState(true);
   const [activeTab, setActiveTab] = useState<ActiveTab>('study');
   const [contentIndex, setContentIndex] = useState<ContentIndex | null>(null);
   const [dayData, setDayData] = useState<DayData | null>(null);
@@ -306,7 +308,9 @@ export default function App() {
   }, []);
 
   return (
-    <div className="mx-auto w-full max-w-[480px] px-3.5 pt-4 pb-24">
+    <>
+      {showSplash && <OpeningSplash onFinish={() => setShowSplash(false)} />}
+      <div className="mx-auto w-full max-w-[480px] px-3.5 pt-4 pb-24">
       {isLoading ? (
         <div className="rounded-2xl border border-[var(--border)] bg-[var(--card-bg)] p-8 text-center shadow-[0_2px_8px_rgba(15,23,42,0.04)]">
           <p className="m-0 text-[0.92rem] font-bold text-[var(--text-main)]">
@@ -398,6 +402,7 @@ export default function App() {
           />
         </>
       )}
-    </div>
+      </div>
+    </>
   );
 }

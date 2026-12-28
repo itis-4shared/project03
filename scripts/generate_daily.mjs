@@ -936,14 +936,61 @@ export function validateDayData(
   return errors;
 }
 
+export const THEME_ROTATION_POOL = [
+  '전철·교통 이용',
+  '직장 업무·일정 관리',
+  '병원·건강 관리',
+  '쇼핑·결제·환불',
+  '식당·음식·요리',
+  '주거·이사·생활 시설',
+  '감정·성격·대인관계',
+  '여행·숙박·관광',
+  '학교·시험·학습',
+  '뉴스·사회·환경',
+  'IT·스마트폰·통신',
+  '날씨·계절·재해 대비',
+  '취미·여가·문화생활',
+  '은행·우체국·행정 절차',
+];
+
+export function selectNextTheme(indexData, nextDay) {
+  const recentThemes = (indexData?.days ?? [])
+    .slice(-10)
+    .map((d) => d.theme)
+    .filter(Boolean);
+  const recentSet = new Set(recentThemes);
+  const startIdx = Math.max(0, (nextDay - 1) % THEME_ROTATION_POOL.length);
+
+  for (let offset = 0; offset < THEME_ROTATION_POOL.length; offset++) {
+    const candidate = THEME_ROTATION_POOL[(startIdx + offset) % THEME_ROTATION_POOL.length];
+    if (!recentSet.has(candidate)) {
+      return { recommendedTheme: candidate, recentThemes };
+    }
+  }
+
+  return {
+    recommendedTheme: THEME_ROTATION_POOL[startIdx],
+    recentThemes,
+  };
+}
+
 export function buildPrompt({
   nextDay,
   targetDate,
   studiedWords,
+  recommendedTheme = '',
+  recentThemes = [],
   previousErrors = [],
   previousCandidate = null,
 }) {
   const padded = String(nextDay).padStart(3, '0');
+  const themeInstruction = recommendedTheme
+    ? `\n   - 이번 회차 권장 테마: **"${recommendedTheme}"** (이 테마와 자연스럽게 연결되는 핵심 JLPT N3 단어 10개를 한 세트로 선정하세요)${
+        recentThemes.length > 0
+          ? `\n   - 최근 사용된 테마(중복 회피): ${recentThemes.join(', ')}`
+          : ''
+      }`
+    : '';
   const feedbackBlock =
     previousErrors.length > 0
       ? previousCandidate
@@ -966,7 +1013,7 @@ Day ${nextDay} (${targetDate}) 학습용 JSON 데이터 1개를 생성하세요.
 
 [필수 규칙 — 단 하나도 위반 금지]
 1. 출력은 오직 순수 JSON 객체 하나만 반환합니다. 마크다운 코드펜스(\`\`\`)나 추가 설명 금지.
-2. 아래 기존 학습 단어 목록과 **단 한 단어도 중복되지 않는** 실용적인 JLPT N3 핵심 단어 10개를 하나의 일관된 생활/직장/사회 테마로 선정하세요:
+2. 아래 기존 학습 단어 목록과 **단 한 단어도 중복되지 않는** 실용적인 JLPT N3 핵심 단어 10개를 하나의 일관된 생활/직장/사회 테마로 선정하세요:${themeInstruction}
 ${studiedWords.join(', ')}
 3. **한글 발음 표기 절대 금지**: 일본어 발음을 한글(예: 아리가또, 타베루, 발음: 카이삿츠)로 절대 적지 마세요. 읽기는 반드시 히라가나 또는 후리가나로만 표기하세요.
 4. **후리가나 표기 규칙**:
@@ -994,7 +1041,7 @@ ${studiedWords.join(', ')}
   "day": ${nextDay},
   "date": "${targetDate}",
   "title": "JLPT N3 Day ${nextDay} 복습 퀴즈",
-  "theme": "한국어 테마명",
+  "theme": "${recommendedTheme || '한국어 테마명'}",
   "words": [
     {
       "id": "day${padded}-w01",
@@ -1241,11 +1288,14 @@ async function main() {
   const relativeFile = `data/day-${paddedDay}.json`;
   const outputPath = path.join(DATA_DIR, `day-${paddedDay}.json`);
   const studiedWords = Array.isArray(indexData.studiedWords) ? indexData.studiedWords : [];
+  const { recommendedTheme, recentThemes } = selectNextTheme(indexData, nextDay);
 
   if (args.dryRun) {
     console.log('[DRY RUN] Daily generation plan:');
     console.log(`  - nextDay: ${nextDay}`);
     console.log(`  - targetDate (KST): ${targetDate}`);
+    console.log(`  - recommendedTheme: ${recommendedTheme}`);
+    console.log(`  - recentThemes: [${recentThemes.join(', ')}]`);
     console.log(`  - model: ${model}`);
     console.log(`  - outputPath: public/${relativeFile}`);
     console.log(`  - excluded studiedWords: ${studiedWords.length}`);
@@ -1271,6 +1321,8 @@ async function main() {
       nextDay,
       targetDate,
       studiedWords,
+      recommendedTheme,
+      recentThemes,
       previousErrors,
       previousCandidate,
     });

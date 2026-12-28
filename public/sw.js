@@ -1,5 +1,11 @@
-const CACHE_NAME = 'jlpt-n3-pwa-v3';
-const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon.svg'];
+const CACHE_NAME = 'jlpt-n3-pwa-v4';
+const APP_SHELL = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './icons/icon.svg',
+  './images/opening-splash.jpg',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
