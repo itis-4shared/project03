@@ -70,7 +70,7 @@ export function OpeningSplash({
         onLoad={() => setImageReady(true)}
         onError={() => setImageReady(true)}
         style={{ transitionDuration: `${fadeMs}ms` }}
-        className={`h-full w-full object-cover object-center transition-transform ease-out ${
+        className={`h-full w-full -translate-y-[5%] object-cover object-center transition-transform ease-out ${
           phase === 'fading' ? 'scale-[1.02]' : 'scale-100'
         }`}
       />
