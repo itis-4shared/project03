@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { autoAnnotateJapanese } from './auto_furigana.mjs';
 import {
   annotateKnownWords,
   detectKoreanPronunciation,
@@ -44,7 +45,17 @@ function annotateOutsideUnderline(text, rubyEntries) {
     .join('');
 }
 
-export function normalizeWeeklyData(data, { wordPool = [] } = {}) {
+function annotatePreservingUnderlineTags(text, rubyEntries) {
+  if (typeof text !== 'string' || !text) return text;
+  const parts = text.split(/(<\/?u>)/g);
+  return parts
+    .map((part) =>
+      part === '<u>' || part === '</u>' ? part : annotateKnownWords(part, rubyEntries)
+    )
+    .join('');
+}
+
+export async function normalizeWeeklyData(data, { wordPool = [] } = {}) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
   const copy = JSON.parse(JSON.stringify(data));
 
@@ -63,8 +74,8 @@ export function normalizeWeeklyData(data, { wordPool = [] } = {}) {
   }
 
   if (Array.isArray(copy.quizzes)) {
-    copy.quizzes.forEach((quiz) => {
-      if (!quiz || typeof quiz !== 'object') return;
+    for (const quiz of copy.quizzes) {
+      if (!quiz || typeof quiz !== 'object') continue;
       if (typeof quiz.targetWord === 'string') quiz.targetWord = quiz.targetWord.trim();
       if (typeof quiz.targetReading === 'string') quiz.targetReading = quiz.targetReading.trim();
 
@@ -97,7 +108,10 @@ export function normalizeWeeklyData(data, { wordPool = [] } = {}) {
               quiz.prompt_ruby = quiz.prompt_ruby.replace(ref.kanji, `<u>${ref.kanji}</u>`);
             }
           }
-          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          const withKnown = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          quiz.prompt_ruby = await autoAnnotateJapanese(withKnown, {
+            protectUnderline: true,
+          });
         } else if (quiz.type === 'kanji_writing') {
           if (Array.isArray(quiz.choices)) {
             quiz.choices = quiz.choices.map((c) =>
@@ -142,17 +156,37 @@ export function normalizeWeeklyData(data, { wordPool = [] } = {}) {
               }
             }
           }
-          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          const withKnown = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          quiz.prompt_ruby = await autoAnnotateJapanese(withKnown, {
+            protectUnderline: true,
+          });
         } else {
-          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          const withKnownPrompt = annotatePreservingUnderlineTags(
+            quiz.prompt_ruby,
+            rubyEntries
+          );
+          quiz.prompt_ruby = await autoAnnotateJapanese(withKnownPrompt, {
+            protectUnderline: false,
+          });
           if (Array.isArray(quiz.choices)) {
-            quiz.choices = quiz.choices.map((c) =>
-              typeof c === 'string' ? annotateOutsideUnderline(c, rubyEntries) : c
-            );
+            const annotatedChoices = [];
+            for (const c of quiz.choices) {
+              if (typeof c === 'string') {
+                const withKnownChoice = annotatePreservingUnderlineTags(c, rubyEntries);
+                annotatedChoices.push(
+                  await autoAnnotateJapanese(withKnownChoice, {
+                    protectUnderline: false,
+                  })
+                );
+              } else {
+                annotatedChoices.push(c);
+              }
+            }
+            quiz.choices = annotatedChoices;
           }
         }
       }
-    });
+    }
   }
 
   return copy;
@@ -477,6 +511,7 @@ export function buildWeeklyPrompt({
   wordPool,
   quizCount = 10,
   previousErrors = [],
+  previousCandidate = null,
 }) {
   const perType = quizCount / REQUIRED_QUIZ_TYPES.length;
   const wordListText = wordPool
@@ -488,9 +523,19 @@ export function buildWeeklyPrompt({
 
   const feedbackBlock =
     previousErrors.length > 0
-      ? `\n\n[이전 시도 검증 실패 항목 — 반드시 모두 수정하세요]\n${previousErrors
-          .map((e, i) => `${i + 1}. ${e}`)
-          .join('\n')}\n`
+      ? previousCandidate
+        ? `\n\n[중요: 부분 수정(Surgical Patch) 모드]
+직전 생성 JSON은 대부분 정상이며 아래 ${previousErrors.length}개 항목만 검증에 실패했습니다.
+처음부터 새로 만들지 말고, 아래 [직전 생성 JSON]에서 **오류가 지적된 문항/보기만 최소한으로 수정**하고 오류가 없는 나머지 문항은 그대로 유지하여 전체 JSON을 출력하세요.
+
+[수정이 필요한 검증 실패 항목]
+${previousErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')}
+
+[직전 생성 JSON]
+${JSON.stringify(previousCandidate, null, 2)}\n`
+        : `\n\n[이전 시도 검증 실패 항목 — 반드시 모두 수정하세요]\n${previousErrors
+            .map((e, i) => `${i + 1}. ${e}`)
+            .join('\n')}\n`
       : '';
 
   return `당신은 JLPT N3 주간 종합 복습 퀴즈 출제 전문가입니다.
@@ -501,7 +546,7 @@ ${wordListText}
 
 [필수 규칙]
 1. 출력은 순수 JSON 객체 1개만 반환 (코드펜스 금지).
-2. 출제 문항 수는 정확히 ${quizCount}문항이며, 아래 5대 유형을 각 ${perType}문항씩 고르게 출제합니다 (예시 마크업을 정확히 따르세요):
+2. 출제 문항 수는 정확히 ${quizCount}문항이며, 4개 \`choices\`는 반드시 서로 다른 4개의 값이어야 합니다(중복 보기 절대 금지). 아래 5대 유형을 각 ${perType}문항씩 고르게 출제합니다:
    - \`kanji_reading\`: \`<u>한자</u>\` 밑줄 안에는 후리가나([읽기]) 금지, \`choices\`는 순수 히라가나 4개
      예) \`prompt_ruby\`: \`"駅[えき]の<u>改札</u>を通[とお]りました。"\`
    - \`kanji_writing\`: 반드시 \`<u>순수히라가나</u>\` 밑줄, \`choices\`는 한자 표기 4개(후리가나 금지)
@@ -728,6 +773,7 @@ async function main() {
   }
 
   let previousErrors = [];
+  let previousCandidate = null;
   let validData = null;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -741,6 +787,7 @@ async function main() {
       wordPool,
       quizCount,
       previousErrors,
+      previousCandidate,
     });
 
     let candidate;
@@ -750,10 +797,11 @@ async function main() {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`  API/JSON error: ${msg}`);
       previousErrors = [`응답 파싱/호출 오류: ${msg}`];
+      previousCandidate = null;
       continue;
     }
 
-    const normalized = normalizeWeeklyData(candidate, { wordPool });
+    const normalized = await normalizeWeeklyData(candidate, { wordPool });
 
     const errors = validateWeeklyData(normalized, {
       expectedWeekId: weekId,
@@ -771,6 +819,7 @@ async function main() {
     console.warn(`  Validation failed (${errors.length} error(s)). Retrying...`);
     errors.forEach((e) => console.warn(`    - ${e}`));
     previousErrors = errors;
+    previousCandidate = normalized;
   }
 
   if (!validData) {

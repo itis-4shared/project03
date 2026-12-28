@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { alignSurfaceAndReading, autoAnnotateJapanese } from './auto_furigana.mjs';
 
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, 'public', 'data');
@@ -193,6 +194,16 @@ function annotateOutsideUnderline(text, rubyEntries) {
     .join('');
 }
 
+function annotatePreservingUnderlineTags(text, rubyEntries) {
+  if (typeof text !== 'string' || !text) return text;
+  const parts = text.split(/(<\/?u>)/g);
+  return parts
+    .map((part) =>
+      part === '<u>' || part === '</u>' ? part : annotateKnownWords(part, rubyEntries)
+    )
+    .join('');
+}
+
 function stripBracketsInsideUnderline(text) {
   return text.replace(/<u>([\s\S]*?)<\/u>/g, (_, inner) => {
     const stripped = inner.replace(RUBY_TOKEN_RE, '$1').replace(/\[[^\[\]\n]*\]/g, '');
@@ -203,22 +214,44 @@ function stripBracketsInsideUnderline(text) {
 /**
  * Deterministically normalizes minor Gemini formatting drift before strict validation.
  */
-export function normalizeDayData(data, { studiedWordsSet = new Set(), nextDay = null } = {}) {
+export async function normalizeDayData(
+  data,
+  { studiedWordsSet = new Set(), nextDay = null } = {}
+) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
   const copy = JSON.parse(JSON.stringify(data));
   const padded = nextDay ? String(nextDay).padStart(3, '0') : null;
 
-  // 1. Normalize words & okurigana sync
+  // 1. Normalize words, self-repair broken ruby, & sync okurigana
   const origKanjiAliases = [];
   if (Array.isArray(copy.words)) {
-    copy.words.forEach((word, idx) => {
-      if (!word || typeof word !== 'object') return;
+    for (let idx = 0; idx < copy.words.length; idx++) {
+      const word = copy.words[idx];
+      if (!word || typeof word !== 'object') continue;
       if (typeof word.id === 'string') word.id = word.id.trim();
       else if (padded) word.id = `day${padded}-w${String(idx + 1).padStart(2, '0')}`;
       if (typeof word.kanji === 'string') word.kanji = word.kanji.trim();
       if (typeof word.ruby === 'string') word.ruby = word.ruby.trim();
       if (typeof word.reading === 'string') word.reading = word.reading.trim();
       if (typeof word.meaning_ko === 'string') word.meaning_ko = word.meaning_ko.trim();
+
+      if (
+        typeof word.kanji === 'string' &&
+        word.kanji &&
+        !HANGUL_ANY_RE.test(word.kanji) &&
+        typeof word.reading === 'string' &&
+        PURE_HIRAGANA_RE.test(word.reading) &&
+        (!word.ruby ||
+          HANGUL_ANY_RE.test(word.ruby) ||
+          findBareKanji(word.ruby).length > 0)
+      ) {
+        const rebuilt = alignSurfaceAndReading(word.kanji, word.reading);
+        if (rebuilt && findBareKanji(rebuilt).length === 0) {
+          word.ruby = rebuilt;
+        } else {
+          word.ruby = await autoAnnotateJapanese(word.kanji, { protectUnderline: false });
+        }
+      }
 
       if (typeof word.ruby === 'string' && word.ruby && typeof word.kanji === 'string') {
         const stripped = stripRubyAndTags(word.ruby);
@@ -232,23 +265,32 @@ export function normalizeDayData(data, { studiedWordsSet = new Set(), nextDay = 
           word.kanji = stripped;
         }
       }
-    });
+    }
   }
 
   const rubyEntries = [
     ...(Array.isArray(copy.words) ? copy.words : [])
-      .filter((w) => w && typeof w.kanji === 'string' && typeof w.ruby === 'string' && w.ruby.includes('['))
+      .filter(
+        (w) =>
+          w &&
+          typeof w.kanji === 'string' &&
+          typeof w.ruby === 'string' &&
+          w.ruby.includes('[')
+      )
       .map((w) => [w.kanji, w.ruby]),
     ...origKanjiAliases,
   ];
 
-  // Also annotate known words inside each word's example sentence
+  // Annotate known words + fallback kuromoji auto-furigana inside each word's example sentence
   if (Array.isArray(copy.words)) {
-    copy.words.forEach((word) => {
+    for (const word of copy.words) {
       if (word?.example?.jp_ruby && typeof word.example.jp_ruby === 'string') {
-        word.example.jp_ruby = annotateKnownWords(word.example.jp_ruby, rubyEntries);
+        const withKnown = annotateKnownWords(word.example.jp_ruby, rubyEntries);
+        word.example.jp_ruby = await autoAnnotateJapanese(withKnown, {
+          protectUnderline: false,
+        });
       }
-    });
+    }
   }
 
   // 2. Build lookups for quiz normalization
@@ -261,10 +303,18 @@ export function normalizeDayData(data, { studiedWordsSet = new Set(), nextDay = 
     if (w.kanji) wordByKanji.set(w.kanji, w);
     if (w.reading) wordByReading.set(w.reading, w);
   }
+  for (const [aliasKanji] of origKanjiAliases) {
+    const matched = (Array.isArray(copy.words) ? copy.words : []).find(
+      (w) => w && w.kanji && w.kanji.startsWith(aliasKanji)
+    );
+    if (matched && !wordByKanji.has(aliasKanji)) {
+      wordByKanji.set(aliasKanji, matched);
+    }
+  }
 
   if (Array.isArray(copy.quizzes)) {
-    copy.quizzes.forEach((quiz) => {
-      if (!quiz || typeof quiz !== 'object') return;
+    for (const quiz of copy.quizzes) {
+      if (!quiz || typeof quiz !== 'object') continue;
       if (typeof quiz.targetWord === 'string') quiz.targetWord = quiz.targetWord.trim();
       if (typeof quiz.targetReading === 'string') quiz.targetReading = quiz.targetReading.trim();
 
@@ -293,12 +343,21 @@ export function normalizeDayData(data, { studiedWordsSet = new Set(), nextDay = 
             quiz.prompt_ruby = stripBracketsInsideUnderline(quiz.prompt_ruby);
           } else if (refWord) {
             if (quiz.prompt_ruby.includes(refWord.ruby)) {
-              quiz.prompt_ruby = quiz.prompt_ruby.replace(refWord.ruby, `<u>${refWord.kanji}</u>`);
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(
+                refWord.ruby,
+                `<u>${refWord.kanji}</u>`
+              );
             } else if (quiz.prompt_ruby.includes(refWord.kanji)) {
-              quiz.prompt_ruby = quiz.prompt_ruby.replace(refWord.kanji, `<u>${refWord.kanji}</u>`);
+              quiz.prompt_ruby = quiz.prompt_ruby.replace(
+                refWord.kanji,
+                `<u>${refWord.kanji}</u>`
+              );
             }
           }
-          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          const withKnown = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          quiz.prompt_ruby = await autoAnnotateJapanese(withKnown, {
+            protectUnderline: true,
+          });
         } else if (quiz.type === 'kanji_writing') {
           if (Array.isArray(quiz.choices)) {
             quiz.choices = quiz.choices.map((c) =>
@@ -346,17 +405,37 @@ export function normalizeDayData(data, { studiedWordsSet = new Set(), nextDay = 
               }
             }
           }
-          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          const withKnown = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          quiz.prompt_ruby = await autoAnnotateJapanese(withKnown, {
+            protectUnderline: true,
+          });
         } else {
-          quiz.prompt_ruby = annotateOutsideUnderline(quiz.prompt_ruby, rubyEntries);
+          const withKnownPrompt = annotatePreservingUnderlineTags(
+            quiz.prompt_ruby,
+            rubyEntries
+          );
+          quiz.prompt_ruby = await autoAnnotateJapanese(withKnownPrompt, {
+            protectUnderline: false,
+          });
           if (Array.isArray(quiz.choices)) {
-            quiz.choices = quiz.choices.map((c) =>
-              typeof c === 'string' ? annotateOutsideUnderline(c, rubyEntries) : c
-            );
+            const annotatedChoices = [];
+            for (const c of quiz.choices) {
+              if (typeof c === 'string') {
+                const withKnownChoice = annotatePreservingUnderlineTags(c, rubyEntries);
+                annotatedChoices.push(
+                  await autoAnnotateJapanese(withKnownChoice, {
+                    protectUnderline: false,
+                  })
+                );
+              } else {
+                annotatedChoices.push(c);
+              }
+            }
+            quiz.choices = annotatedChoices;
           }
         }
       }
-    });
+    }
   }
 
   return copy;
@@ -857,13 +936,29 @@ export function validateDayData(
   return errors;
 }
 
-export function buildPrompt({ nextDay, targetDate, studiedWords, previousErrors = [] }) {
+export function buildPrompt({
+  nextDay,
+  targetDate,
+  studiedWords,
+  previousErrors = [],
+  previousCandidate = null,
+}) {
   const padded = String(nextDay).padStart(3, '0');
   const feedbackBlock =
     previousErrors.length > 0
-      ? `\n\n[이전 시도 검증 실패 항목 — 반드시 모두 수정해서 다시 출력하세요]\n${previousErrors
-          .map((e, i) => `${i + 1}. ${e}`)
-          .join('\n')}\n`
+      ? previousCandidate
+        ? `\n\n[중요: 부분 수정(Surgical Patch) 모드]
+직전 생성 JSON은 대부분 정상이며 아래 ${previousErrors.length}개 항목만 검증에 실패했습니다.
+처음부터 새로 만들지 말고, 아래 [직전 생성 JSON]에서 **오류가 지적된 단어(및 해당 단어를 출제한 퀴즈) 또는 중복/오류 보기만 최소한으로 교체**하고, 오류가 없는 나머지 단어·예문·문항은 **절대 건드리지 말고 그대로 유지**하여 전체 JSON을 출력하세요.
+
+[수정이 필요한 검증 실패 항목]
+${previousErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')}
+
+[직전 생성 JSON]
+${JSON.stringify(previousCandidate, null, 2)}\n`
+        : `\n\n[이전 시도 검증 실패 항목 — 반드시 모두 수정해서 다시 출력하세요]\n${previousErrors
+            .map((e, i) => `${i + 1}. ${e}`)
+            .join('\n')}\n`
       : '';
 
   return `당신은 JLPT N3 전문 일본어 학습 콘텐츠 제작자입니다.
@@ -882,10 +977,10 @@ ${studiedWords.join(', ')}
    - 예외 2: \`kanji_writing\` 문항의 \`choices\`(4개 한자 보기)에는 후리가나를 넣지 마세요.
    - \`example.jp_ruby\`와 \`prompt_ruby\`에는 한글을 절대 넣지 마세요.
 5. **신자체·어원 포인트**: 각 단어의 \`shinjitai_note\`에는 신자체/구자체 비교 또는 부수·어원 포인트를 한국어로 명확히 적습니다(한글 발음 표기 금지).
-6. **퀴즈 10문항 구성 (아래 예시 마크업을 정확히 따르세요)**:
-   - \`kanji_reading\` (2문항): 밑줄 한자에 후리가나 없음, \`choices\`는 순수 히라가나 4개
+6. **퀴즈 10문항 구성 (4개 \`choices\`는 반드시 서로 다른 4개의 값이어야 하며 중복 보기 절대 금지, 일본어만 사용)**:
+   - \`kanji_reading\` (2문항): 밑줄 한자에 후리가나 없음, \`choices\`는 **서로 다른 순수 히라가나** 4개(한글 절대 금지!)
      예) \`prompt_ruby\`: \`"駅[えき]の<u>改札</u>を通[とお]りました。"\`, \`choices\`: \`["かいさつ", "かいさっ", "がくさつ", "かいしゅ"]\`
-   - \`kanji_writing\` (2문항): 반드시 \`<u>순수히라가나</u>\` 태그 사용, \`choices\`는 후리가나 없는 한자 4개
+   - \`kanji_writing\` (2문항): 반드시 \`<u>순수히라가나</u>\` 태그 사용, \`choices\`는 **서로 다른 한자 4개**(후리가나 없음)
      예) \`prompt_ruby\`: \`"電[でん]車[しゃ]の<u>ちえん</u>が続[つづ]いています。"\`, \`choices\`: \`["遅延", "地延", "遅縁", "知延"]\`
    - \`context_usage\` (2문항): \`（　　）\` 빈칸 문맥 규정, 모든 한자에 후리가나 필수
      예) \`prompt_ruby\`: \`"先[さき]に（　　）を済[す]ませました。"\`, \`choices\`: \`["調[ちょう]整[せい]", "提[てい]案[あん]", "実[じっ]行[こう]", "誤[ご]解[かい]"]\`
@@ -1075,6 +1170,7 @@ async function main() {
   }
 
   let previousErrors = [];
+  let previousCandidate = null;
   let validData = null;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -1086,6 +1182,7 @@ async function main() {
       targetDate,
       studiedWords,
       previousErrors,
+      previousCandidate,
     });
 
     let candidate;
@@ -1095,10 +1192,11 @@ async function main() {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`  API/JSON error: ${msg}`);
       previousErrors = [`응답 파싱/호출 오류: ${msg}`];
+      previousCandidate = null;
       continue;
     }
 
-    const normalized = normalizeDayData(candidate, {
+    const normalized = await normalizeDayData(candidate, {
       studiedWordsSet: new Set(studiedWords),
       nextDay,
     });
@@ -1118,6 +1216,7 @@ async function main() {
     console.warn(`  Validation failed (${errors.length} error(s)). Retrying...`);
     errors.forEach((e) => console.warn(`    - ${e}`));
     previousErrors = errors;
+    previousCandidate = normalized;
   }
 
   if (!validData) {
